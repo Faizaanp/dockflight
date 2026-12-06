@@ -1,0 +1,9 @@
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: example-secret-password
+    volumes:
+      - pgdata:/var/lib/postgresql
+volumes:
+  pgdata:
