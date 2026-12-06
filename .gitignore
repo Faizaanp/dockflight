@@ -1,0 +1,17 @@
+# Binaries
+/dockflight
+/dockflight.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test & coverage artifacts
+*.test
+*.out
+coverage.out
+
+# OS & editor files
+.DS_Store
+Thumbs.db
