@@ -1,0 +1,281 @@
+package compose
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadSpecsSecretHygieneAndDotEnvSeparation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OS_ENV_ONLY_SECRET", "os-secret-value-777")
+
+	// Project .env has PG_TAG (interpolation), PORT_EXT (port interpolation), and DOTENV_ONLY_SECRET (must NOT enter ContainerEnvKeys or leak!)
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("PG_TAG=17\nPORT_EXT=5432\nDOTENV_ONLY_SECRET=super-secret-value-999\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.env"), []byte("ENVFILE_KEY=top-secret-token-abc\nexport EXPORTED_KEY=another-secret-xyz\nBARE_ENVFILE_KEY\n# comment\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	composeYAML := `
+services:
+  db:
+    image: postgres:${PG_TAG:-16}
+    environment:
+      POSTGRES_PASSWORD: ultra-secret-db-password
+      BARE_ENVIRONMENT_KEY:
+    env_file:
+      - app.env
+      - missing.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data/
+    ports:
+      - "${PORT_EXT}:5432"
+      - "5353:5353/udp"
+    command: ["./entrypoint.sh", "--token=${DOTENV_ONLY_SECRET}", "--os=${OS_ENV_ONLY_SECRET}"]
+  api:
+    image: myapi:1.0
+    depends_on:
+      db:
+        condition: service_healthy
+  worker:
+    image: myworker:1.0
+    depends_on:
+      db:
+        condition: service_healthy
+  logger:
+    image: mylogger:1.0
+    depends_on:
+      db:
+        condition: service_started
+  builder_only:
+    build: .
+volumes:
+  pgdata:
+`
+
+	cPath := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(cPath, []byte(composeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	specs, displayPath, err := LoadSpecs(context.Background(), LoadOptions{
+		Files:      []string{cPath},
+		WorkingDir: dir,
+		Stderr:     &stderr,
+	})
+	if err != nil {
+		t.Fatalf("LoadSpecs failed: %v", err)
+	}
+	if displayPath != "compose.yaml" {
+		t.Fatalf("expected displayPath compose.yaml, got %q", displayPath)
+	}
+	if !strings.Contains(stderr.String(), "note:") || !strings.Contains(stderr.String(), "missing.env") {
+		t.Fatalf("expected stderr note about missing.env, got %q", stderr.String())
+	}
+	if _, exists := specs["builder_only"]; exists {
+		t.Fatalf("build-only service without image: must be skipped")
+	}
+	db := specs["db"]
+	if db == nil {
+		t.Fatalf("expected db service in specs")
+	}
+	if db.Image != "postgres:17" {
+		t.Fatalf("expected interpolated image postgres:17, got %q", db.Image)
+	}
+	if len(db.Mounts) != 1 || db.Mounts[0].Target != "/var/lib/postgresql/data" || db.Mounts[0].Type != "volume" {
+		t.Fatalf("unexpected mounts: %+v", db.Mounts)
+	}
+	if !db.MappedContainerPorts["5432/tcp"] || !db.MappedContainerPorts["5353/udp"] {
+		t.Fatalf("unexpected MappedContainerPorts: %v", db.MappedContainerPorts)
+	}
+	for _, k := range []string{"POSTGRES_PASSWORD", "BARE_ENVIRONMENT_KEY", "ENVFILE_KEY", "EXPORTED_KEY", "BARE_ENVFILE_KEY"} {
+		if !db.ContainerEnvKeys[k] {
+			t.Fatalf("expected %s in ContainerEnvKeys: %v", k, db.ContainerEnvKeys)
+		}
+	}
+	for _, k := range []string{"DOTENV_ONLY_SECRET", "PG_TAG", "PORT_EXT", "OS_ENV_ONLY_SECRET"} {
+		if db.ContainerEnvKeys[k] {
+			t.Fatalf("project .env / OS env key %s must NOT populate ContainerEnvKeys: %v", k, db.ContainerEnvKeys)
+		}
+	}
+	if !db.HasExplicitCommand {
+		t.Fatalf("expected HasExplicitCommand=true")
+	}
+	wantCmd := []string{"./entrypoint.sh", "--token=${DOTENV_ONLY_SECRET}", "--os=${OS_ENV_ONLY_SECRET}"}
+	if len(db.CommandArgs) != len(wantCmd) {
+		t.Fatalf("CommandArgs = %v, want %v", db.CommandArgs, wantCmd)
+	}
+	for i := range wantCmd {
+		if db.CommandArgs[i] != wantCmd[i] {
+			t.Fatalf("CommandArgs[%d] = %q, want %q", i, db.CommandArgs[i], wantCmd[i])
+		}
+	}
+	if len(db.HealthDependents) != 2 || db.HealthDependents[0] != "api" || db.HealthDependents[1] != "worker" {
+		t.Fatalf("expected sorted HealthDependents=[api worker], got %v", db.HealthDependents)
+	}
+
+	// Secret-leak check across serialized struct
+	rawJSON, err := json.Marshal(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"super-secret-value-999", "top-secret-token-abc", "another-secret-xyz", "ultra-secret-db-password", "os-secret-value-777"} {
+		if strings.Contains(string(rawJSON), secret) {
+			t.Fatalf("SECURITY VIOLATION: secret value %q leaked into ServiceSpec JSON!", secret)
+		}
+	}
+}
+
+func TestMissingExplicitEnvFileEmitsNoteAndContinues(t *testing.T) {
+	dir := t.TempDir()
+	cPath := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(cPath, []byte("services:\n  app:\n    image: alpine:3.20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	specs, _, err := LoadSpecs(context.Background(), LoadOptions{
+		Files:      []string{cPath},
+		EnvFile:    filepath.Join(dir, "nonexistent.env"),
+		WorkingDir: dir,
+		Stderr:     &stderr,
+	})
+	if err != nil {
+		t.Fatalf("expected LoadSpecs to continue on missing --env-file, got: %v", err)
+	}
+	if specs["app"] == nil || specs["app"].Image != "alpine:3.20" {
+		t.Fatalf("unexpected specs: %+v", specs)
+	}
+	if !strings.Contains(stderr.String(), "note:") || !strings.Contains(stderr.String(), "nonexistent.env") {
+		t.Fatalf("expected stderr note for missing --env-file, got %q", stderr.String())
+	}
+}
+
+func TestTargetShorthandAndBaseFileNewSpecResolution(t *testing.T) {
+	dir := t.TempDir()
+	oldYML := filepath.Join(dir, "old.yml")
+	newYML := filepath.Join(dir, "new.yml")
+	if err := os.WriteFile(oldYML, []byte("services:\n  db:\n    image: postgres:17\n    volumes:\n      - pgdata:/var/lib/postgresql/data\n  reg:\n    image: localhost:5000/org/app:1.0@sha256:abcdef0123456789\n  same:\n    image: alpine:3.20\nvolumes:\n  pgdata:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newYML, []byte("services:\n  db:\n    image: postgres:18\n    volumes:\n      - pgdata:/var/lib/postgresql\n  reg:\n    image: localhost:5000/org/app:1.0@sha256:abcdef0123456789\n  same:\n    image: alpine:3.20\n  brandnew:\n    image: redis:7\nvolumes:\n  pgdata:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pairs, _, err := ResolveBaseFilePairs(context.Background(), LoadOptions{Files: []string{oldYML}}, LoadOptions{Files: []string{newYML}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 1 || pairs[0].Service != "db" {
+		t.Fatalf("expected only changed service db (skipping brandnew and unchanged), got %+v", pairs)
+	}
+	if pairs[0].OldRef != "postgres:17" || pairs[0].NewRef != "postgres:18" {
+		t.Fatalf("unexpected refs: %+v", pairs[0])
+	}
+	if len(pairs[0].Spec.Mounts) != 1 || pairs[0].Spec.Mounts[0].Target != "/var/lib/postgresql" {
+		t.Fatalf("expected NEW Compose mount /var/lib/postgresql, got %+v", pairs[0].Spec.Mounts)
+	}
+
+	// Shorthand --target db=:19 and registry+port+digest stripping
+	specs, _, err := LoadSpecs(context.Background(), LoadOptions{Files: []string{oldYML}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tPairs, err := ResolveTargetFlagPairs(specs, []string{"db=:19", "reg=:2.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tPairs) != 2 || tPairs[0].NewRef != "postgres:19" || tPairs[1].NewRef != "localhost:5000/org/app:2.0" {
+		t.Fatalf("unexpected target pairs: %+v", tPairs)
+	}
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+func TestResolveGitBasePairsSubdirDotEnvAndBrandNewFile(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	repoDir := t.TempDir()
+	runGit(t, repoDir, "init")
+	runGit(t, repoDir, "config", "user.email", "test@example.com")
+	runGit(t, repoDir, "config", "user.name", "Test User")
+
+	subDir := filepath.Join(repoDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// sub/.env provides OLD_TAG for base commit interpolation and NEW_TAG for working tree;
+	// ResolveGitBasePairs MUST pass sub/ as baseOpts.WorkingDir so sub/.env is found!
+	if err := os.WriteFile(filepath.Join(subDir, ".env"), []byte("BASE_TAG=17\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subCompose := filepath.Join(subDir, "compose.yaml")
+	if err := os.WriteFile(subCompose, []byte("services:\n  db:\n    image: postgres:${BASE_TAG}\n    volumes:\n      - pgdata:/var/lib/postgresql/data\nvolumes:\n  pgdata:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "initial")
+
+	// Update sub/compose.yaml in working tree (and add a brandnew service)
+	if err := os.WriteFile(subCompose, []byte("services:\n  db:\n    image: postgres:18\n    volumes:\n      - pgdata:/var/lib/postgresql\n  cache:\n    image: redis:7\nvolumes:\n  pgdata:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test running with Files: [subCompose] and empty WorkingDir (WorkingDir inferred from file dir)
+	pairs, displayPath, err := ResolveGitBasePairs(context.Background(), "HEAD", LoadOptions{
+		Files: []string{subCompose},
+	})
+	if err != nil {
+		t.Fatalf("ResolveGitBasePairs failed: %v", err)
+	}
+	if displayPath != "compose.yaml" {
+		t.Fatalf("expected displayPath compose.yaml, got %q", displayPath)
+	}
+	if len(pairs) != 1 || pairs[0].Service != "db" {
+		t.Fatalf("expected only changed service db, got %+v", pairs)
+	}
+	if pairs[0].OldRef != "postgres:17" || pairs[0].NewRef != "postgres:18" {
+		t.Fatalf("expected OldRef=postgres:17 (interpolated from sub/.env!) and NewRef=postgres:18, got %+v", pairs[0])
+	}
+	if pairs[0].Spec.Mounts[0].Target != "/var/lib/postgresql" {
+		t.Fatalf("expected NEW mount /var/lib/postgresql, got %+v", pairs[0].Spec.Mounts)
+	}
+
+	// Test brand-new Compose file not present in HEAD -> returns 0 pairs cleanly
+	brandNewFile := filepath.Join(repoDir, "brandnew.yaml")
+	if err := os.WriteFile(brandNewFile, []byte("services:\n  web:\n    image: nginx:1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bnPairs, bnPath, err := ResolveGitBasePairs(context.Background(), "HEAD", LoadOptions{
+		Files: []string{brandNewFile},
+	})
+	if err != nil {
+		t.Fatalf("expected brand-new Compose file to skip cleanly, got err: %v", err)
+	}
+	if bnPath != "brandnew.yaml" || len(bnPairs) != 0 {
+		t.Fatalf("expected 0 pairs and brandnew.yaml, got pairs=%+v path=%q", bnPairs, bnPath)
+	}
+
+	// Test missing git ref -> returns shallow-clone remediation error
+	_, _, err = ResolveGitBasePairs(context.Background(), "refs/heads/nonexistent-branch", LoadOptions{
+		Files: []string{subCompose},
+	})
+	if err == nil || !strings.Contains(err.Error(), "fetch-depth: 0") {
+		t.Fatalf("expected shallow-clone remediation error for missing ref, got: %v", err)
+	}
+}
