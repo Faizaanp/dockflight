@@ -28,6 +28,14 @@ func TestPlatformParseAndDefault(t *testing.T) {
 		t.Fatalf("FormatPlatform(linux/arm64/v8) = %q, want linux/arm64", got)
 	}
 
+	pArm64V7, err := ParsePlatform("linux/arm64/v7")
+	if err != nil || pArm64V7.OS != "linux" || pArm64V7.Arch != "arm64" || pArm64V7.Variant != "v7" {
+		t.Fatalf("ParsePlatform(linux/arm64/v7) = %+v, err=%v", pArm64V7, err)
+	}
+	if got := FormatPlatform(pArm64V7); got != "linux/arm64/v7" {
+		t.Fatalf("FormatPlatform(linux/arm64/v7) = %q, want linux/arm64/v7", got)
+	}
+
 	pArm, err := ParsePlatform("linux/arm/v7")
 	if err != nil || pArm.OS != "linux" || pArm.Arch != "arm" || pArm.Variant != "v7" {
 		t.Fatalf("ParsePlatform(linux/arm/v7) = %+v, err=%v", pArm, err)

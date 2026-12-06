@@ -38,7 +38,7 @@ func ParsePlatform(s string) (diff.PlatformSpec, error) {
 
 // FormatPlatform formats a PlatformSpec for display and deduplication keys.
 func FormatPlatform(p diff.PlatformSpec) string {
-	if p.Variant != "" && p.Arch != "arm64" {
+	if p.Variant != "" && !(p.Arch == "arm64" && p.Variant == "v8") {
 		return fmt.Sprintf("%s/%s/%s", p.OS, p.Arch, p.Variant)
 	}
 	return fmt.Sprintf("%s/%s", p.OS, p.Arch)
