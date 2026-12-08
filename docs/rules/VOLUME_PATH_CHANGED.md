@@ -1,8 +1,9 @@
 # `VOLUME_PATH_CHANGED`
 
 **Severity:**
-- `HIGH` (Exit code `1`) when the image removes a declared `VOLUME` that your `compose.yaml` currently mounts (and it was not already grouped into `DATA_PATH_OUTSIDE_MOUNT`).
+- `HIGH` (Exit code `1`) when the image removes a declared `VOLUME` that your `compose.yaml` currently mounts (and it was not already grouped into `DATA_PATH_OUTSIDE_MOUNT` or replaced by a covering parent `VOLUME` inside the same mount).
 - `MEDIUM` (Exit code `0`, or `1` with `--strict`) when the target image declares a new `VOLUME` not covered by any mount in `compose.yaml`, or in standalone `dockflight diff` mode.
+- `INFO` (Exit code `0`) when the image drops `VOLUME` metadata without adding any new `VOLUME` while keeping `WORKDIR` inside your mount (e.g., `redis:7` → `redis:8`), or when the image generalizes a `VOLUME` to a parent directory while you explicitly pin the data-path `ENV` (e.g., `PGDATA`) in `compose.yaml`.
 
 ## When It Triggers
 

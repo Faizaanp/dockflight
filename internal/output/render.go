@@ -8,9 +8,55 @@ import (
 	"github.com/faizaanp/dockflight/internal/diff"
 )
 
+// ValidateFormat checks whether format is supported before performing any I/O.
+func ValidateFormat(format string) error {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "table", "json", "markdown", "md":
+		return nil
+	default:
+		return fmt.Errorf("unsupported --format %q: expected table, json, or markdown", format)
+	}
+}
+
+// sanitizeLine strips/replaces control characters, newlines, and ANSI ESC bytes
+// from untrusted OCI metadata so it cannot spoof extra lines or terminal escapes.
+func sanitizeLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\r' || c == '\n' || c == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// sanitizeMarkdownText neutralizes line breaks, control characters, and raw HTML tags/comments
+// in untrusted OCI metadata rendered into GitHub PR comments.
+func sanitizeMarkdownText(s string) string {
+	return strings.ReplaceAll(sanitizeLine(s), "<", "&lt;")
+}
+
+// sanitizeMarkdownCode sanitizes untrusted text placed inside inline code / table cells.
+func sanitizeMarkdownCode(s string) string {
+	s = sanitizeMarkdownText(s)
+	s = strings.ReplaceAll(s, "|", `\|`)
+	s = strings.ReplaceAll(s, "`", "'")
+	return s
+}
+
 // Render formats report into w using the requested format ("table", "json", or "markdown").
 // It ensures the mandatory scope-honesty footer is always populated.
 func Render(w io.Writer, format string, report diff.Report, color bool) error {
+	if err := ValidateFormat(format); err != nil {
+		return err
+	}
 	if strings.TrimSpace(report.Footer) == "" {
 		report.Footer = diff.MandatoryFooter
 	}

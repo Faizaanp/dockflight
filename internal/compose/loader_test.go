@@ -271,11 +271,110 @@ func TestResolveGitBasePairsSubdirDotEnvAndBrandNewFile(t *testing.T) {
 		t.Fatalf("expected 0 pairs and brandnew.yaml, got pairs=%+v path=%q", bnPairs, bnPath)
 	}
 
-	// Test missing git ref -> returns shallow-clone remediation error
-	_, _, err = ResolveGitBasePairs(context.Background(), "refs/heads/nonexistent-branch", LoadOptions{
+	// Test missing git ref with origin/ prefix -> strips origin/ in fetch hint
+	_, _, err = ResolveGitBasePairs(context.Background(), "origin/nonexistent-branch", LoadOptions{
 		Files: []string{subCompose},
 	})
-	if err == nil || !strings.Contains(err.Error(), "fetch-depth: 0") {
-		t.Fatalf("expected shallow-clone remediation error for missing ref, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "git fetch origin nonexistent-branch --depth=1") {
+		t.Fatalf("expected stripped origin/ in shallow-clone hint, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "origin origin/") {
+		t.Fatalf("must not double origin prefix in hint: %v", err)
+	}
+
+	// Test missing git ref with upstream/ prefix -> uses `git fetch upstream <branch>`
+	_, _, err = ResolveGitBasePairs(context.Background(), "upstream/nonexistent-branch", LoadOptions{
+		Files: []string{subCompose},
+	})
+	if err == nil || !strings.Contains(err.Error(), "git fetch upstream nonexistent-branch --depth=1") {
+		t.Fatalf("expected `git fetch upstream nonexistent-branch --depth=1` in hint, got: %v", err)
+	}
+
+	// Test all-zero SHA -> clear message
+	_, _, err = ResolveGitBasePairs(context.Background(), "0000000000000000000000000000000000000000", LoadOptions{
+		Files: []string{subCompose},
+	})
+	if err == nil || !strings.Contains(err.Error(), "all-zero SHA") {
+		t.Fatalf("expected all-zero SHA error, got: %v", err)
+	}
+}
+
+func TestLoadSpecsMissingDotEnvVolumeFallbackAndEnvKeyValidation(t *testing.T) {
+	dir := t.TempDir()
+	// Immich-style Compose file with unset ${UPLOAD_LOCATION} and ${DB_DATA_LOCATION} and missing .env
+	composeYML := `services:
+  immich:
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}
+    volumes:
+      - ${UPLOAD_LOCATION}:/usr/src/app/upload
+    env_file:
+      - bad.env
+  database:
+    image: postgres:17
+    volumes:
+      - ${DB_DATA_LOCATION}:/var/lib/postgresql/data
+`
+	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(composeYML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// bad.env contains a valid key, an export key, and a bogus shell command line
+	if err := os.WriteFile(filepath.Join(dir, "bad.env"), []byte("VALID_KEY=secret\nexport EXPORTED_KEY=1\necho \"not a key\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	specs, _, err := LoadSpecs(context.Background(), LoadOptions{
+		WorkingDir: dir,
+		Stderr:     &stderr,
+	})
+	if err != nil {
+		t.Fatalf("expected missing .env fallback to succeed, got error: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "note: .env not found; substituted placeholder host paths") {
+		t.Fatalf("expected note on stderr, got: %q", stderr.String())
+	}
+	dbSpec := specs["database"]
+	if dbSpec == nil || len(dbSpec.Mounts) != 1 || dbSpec.Mounts[0].Target != "/var/lib/postgresql/data" {
+		t.Fatalf("expected preserved mount target /var/lib/postgresql/data, got %+v", dbSpec)
+	}
+	immSpec := specs["immich"]
+	if immSpec == nil || immSpec.Image != "ghcr.io/immich-app/immich-server:release" {
+		t.Fatalf("expected default image tag release preserved, got %+v", immSpec)
+	}
+	if !immSpec.ContainerEnvKeys["VALID_KEY"] || !immSpec.ContainerEnvKeys["EXPORTED_KEY"] {
+		t.Fatalf("expected valid keys in ContainerEnvKeys, got %+v", immSpec.ContainerEnvKeys)
+	}
+	for k := range immSpec.ContainerEnvKeys {
+		if strings.Contains(k, "echo") {
+			t.Fatalf("invalid shell line must not be added to ContainerEnvKeys: %q", k)
+		}
+	}
+
+	// Partial .env (defines IMMICH_VERSION=v1.120 but omits UPLOAD_LOCATION / DB_DATA_LOCATION)
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("IMMICH_VERSION=v1.120\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	partialSpecs, _, err := LoadSpecs(context.Background(), LoadOptions{
+		WorkingDir: dir,
+		Stderr:     &stderr,
+	})
+	if err != nil {
+		t.Fatalf("expected partial .env fallback to succeed, got error: %v", err)
+	}
+	if partialSpecs["immich"] == nil || partialSpecs["immich"].Image != "ghcr.io/immich-app/immich-server:v1.120" {
+		t.Fatalf("expected partial .env IMMICH_VERSION=v1.120 preserved, got %+v", partialSpecs["immich"])
+	}
+	if !strings.Contains(stderr.String(), "missing from .env") {
+		t.Fatalf("expected partial .env placeholder note on stderr, got: %q", stderr.String())
+	}
+
+	// Verify duplicate --target deduplication
+	pairs, err := ResolveTargetFlagPairs(specs, []string{"database=:18", "database=postgres:18"})
+	if err != nil {
+		t.Fatalf("ResolveTargetFlagPairs failed: %v", err)
+	}
+	if len(pairs) != 1 {
+		t.Fatalf("expected duplicate --target deduplicated to 1 pair, got %+v", pairs)
 	}
 }

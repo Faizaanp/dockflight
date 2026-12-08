@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/faizaanp/dockflight/internal/diff"
+	"github.com/faizaanp/dockflight/internal/releases"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -413,5 +414,277 @@ func TestAcceptanceCompiledBinarySmoke(t *testing.T) {
 	}
 	if !strings.Contains(diffOut0.String(), "Not checked: application config syntax") {
 		t.Fatalf("expected mandatory footer in diff exit-0 stdout:\n%s", diffOut0.String())
+	}
+}
+
+func TestM2AcceptanceReleaseNotesAdvisoryFormatsAndSecretSafety(t *testing.T) {
+	tokenSecret := "ghp_M2_ACCEPTANCE_SECRET_9988776655"
+	t.Setenv("GITHUB_TOKEN", tokenSecret)
+
+	regSrv := httptest.NewServer(registry.New())
+	defer regSrv.Close()
+	host := strings.TrimPrefix(regSrv.URL, "http://")
+
+	oldRef := pushImg(t, host, "traefik:v2.11.0", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{
+			Labels: map[string]string{
+				"org.opencontainers.image.source": "https://github.com/traefik/traefik",
+			},
+		},
+	})
+	newRef := pushImg(t, host, "traefik:v3.0.0", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{
+			Labels: map[string]string{
+				"org.opencontainers.image.source": "https://github.com/traefik/traefik",
+			},
+		},
+	})
+	infoRef := pushImg(t, host, "traefik:v3.0.1", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{
+			Labels: map[string]string{
+				"org.opencontainers.image.source": "https://github.com/traefik/traefik",
+			},
+		},
+	})
+
+	var ghHits atomic.Int32
+	var sawAuthHeader atomic.Bool
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ghHits.Add(1)
+		if r.Header.Get("Authorization") == "Bearer "+tokenSecret {
+			sawAuthHeader.Store(true)
+		}
+		if r.URL.Path != "/repos/traefik/traefik/releases" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"tag_name":   "v3.0.1",
+				"html_url":   "https://github.com/traefik/traefik/releases/tag/v3.0.1",
+				"body":       "Breaking change: default TLS cipher order updated.",
+				"draft":      false,
+				"prerelease": false,
+			},
+			{
+				"tag_name":   "v3.0.0",
+				"html_url":   "https://github.com/traefik/traefik/releases/tag/v3.0.0",
+				"body":       "Breaking change: TRAEFIK_API_DASHBOARD and /etc/traefik config layout changed.",
+				"draft":      false,
+				"prerelease": false,
+			},
+		})
+	}))
+	defer ghSrv.Close()
+
+	origScanner := newReleaseScanner
+	newReleaseScanner = func() *releases.Scanner {
+		return releases.NewScanner(releases.ScannerOptions{APIBaseURL: ghSrv.URL})
+	}
+	t.Cleanup(func() {
+		newReleaseScanner = origScanner
+	})
+
+	dir := t.TempDir()
+	cFile := filepath.Join(dir, "compose.yaml")
+	composeYAML := "services:\n" +
+		"  proxy:\n" +
+		"    image: " + oldRef + "\n" +
+		"    environment:\n" +
+		"      TRAEFIK_API_DASHBOARD: \"true\"\n" +
+		"    volumes:\n" +
+		"      - ./traefik:/etc/traefik\n"
+	if err := os.WriteFile(cFile, []byte(composeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	footerLines := strings.Split(strings.TrimSpace(diff.MandatoryFooter), "\n")
+	if len(footerLines) == 0 {
+		t.Fatal("MandatoryFooter must not be empty")
+	}
+
+	// 1. Verify RELEASE_NOTES_ADVISORY across table, json, markdown outputs
+	for _, format := range []string{"table", "json", "markdown"} {
+		t.Run("format_"+format, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Run([]string{
+				"check", "-f", cFile, "--target", "proxy=" + newRef,
+				"--platform", "linux/amd64", "--no-cache", "--format", format,
+			}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("format %s expected exit 0 on MEDIUM advisory without --strict, got code=%d stdout=%s stderr=%s", format, code, stdout.String(), stderr.String())
+			}
+
+			outStr := stdout.String()
+			combined := outStr + stderr.String()
+			if strings.Contains(combined, tokenSecret) {
+				t.Fatalf("CRITICAL SECURITY BUG: GITHUB_TOKEN leaked into %s output!\n%s", format, combined)
+			}
+			if !strings.Contains(outStr, "RELEASE_NOTES_ADVISORY") {
+				t.Fatalf("expected RELEASE_NOTES_ADVISORY in %s output:\n%s", format, outStr)
+			}
+			if !strings.Contains(outStr, diff.DocsURLFor("RELEASE_NOTES_ADVISORY")) {
+				t.Fatalf("expected DocsURL for RELEASE_NOTES_ADVISORY in %s output:\n%s", format, outStr)
+			}
+
+			switch format {
+			case "json":
+				var rep diff.Report
+				if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+					t.Fatalf("invalid json output: %v\n%s", err, outStr)
+				}
+				if rep.Footer != diff.MandatoryFooter {
+					t.Fatalf("json footer mismatch: got %q want %q", rep.Footer, diff.MandatoryFooter)
+				}
+				var sawMedium bool
+				for _, f := range rep.Services[0].Findings {
+					if f.RuleID == "RELEASE_NOTES_ADVISORY" && f.Severity == diff.SeverityMedium {
+						sawMedium = true
+					}
+				}
+				if !sawMedium {
+					t.Fatalf("expected MEDIUM RELEASE_NOTES_ADVISORY in json report: %+v", rep.Services[0].Findings)
+				}
+			case "table":
+				if !strings.Contains(outStr, strings.TrimSpace(diff.MandatoryFooter)) {
+					t.Fatalf("expected verbatim MandatoryFooter in table output:\n%s", outStr)
+				}
+			case "markdown":
+				for _, line := range footerLines {
+					if !strings.Contains(outStr, line) {
+						t.Fatalf("expected MandatoryFooter line %q in markdown output:\n%s", line, outStr)
+					}
+				}
+			}
+		})
+	}
+
+	if !sawAuthHeader.Load() {
+		t.Fatal("expected mock GitHub API server to receive Bearer GITHUB_TOKEN Authorization header")
+	}
+
+	// 2. Advisory INFO finding (breaking keyword without env/mount mention) exits 0 even under --strict
+	var outInfo, errInfo bytes.Buffer
+	codeInfo := Run([]string{
+		"check", "-f", cFile, "--target", "proxy=" + infoRef,
+		"--strict", "--platform", "linux/amd64", "--no-cache", "--format", "json",
+	}, &outInfo, &errInfo)
+	if codeInfo != 0 {
+		t.Fatalf("expected INFO RELEASE_NOTES_ADVISORY with --strict to exit 0, got code=%d out=%s err=%s", codeInfo, outInfo.String(), errInfo.String())
+	}
+	var repInfo diff.Report
+	if err := json.Unmarshal(outInfo.Bytes(), &repInfo); err != nil {
+		t.Fatalf("invalid json output for INFO case: %v\n%s", err, outInfo.String())
+	}
+	var sawInfo bool
+	for _, f := range repInfo.Services[0].Findings {
+		if f.RuleID == "RELEASE_NOTES_ADVISORY" {
+			if f.Severity != diff.SeverityInfo {
+				t.Fatalf("expected INFO RELEASE_NOTES_ADVISORY for v3.0.1, got %s", f.Severity)
+			}
+			sawInfo = true
+		}
+	}
+	if !sawInfo {
+		t.Fatalf("expected INFO RELEASE_NOTES_ADVISORY in findings, got %+v", repInfo.Services[0].Findings)
+	}
+
+	// 3. --no-releases suppresses RELEASE_NOTES_ADVISORY and skips all GitHub API requests
+	hitsBefore := ghHits.Load()
+	var outNoRel, errNoRel bytes.Buffer
+	codeNoRel := Run([]string{
+		"check", "-f", cFile, "--target", "proxy=" + newRef,
+		"--no-releases", "--strict", "--platform", "linux/amd64", "--no-cache", "--format", "markdown",
+	}, &outNoRel, &errNoRel)
+	if codeNoRel != 0 {
+		t.Fatalf("expected exit 0 with --no-releases --strict, got code=%d out=%s err=%s", codeNoRel, outNoRel.String(), errNoRel.String())
+	}
+	if strings.Contains(outNoRel.String(), "RELEASE_NOTES_ADVISORY") {
+		t.Fatalf("expected RELEASE_NOTES_ADVISORY suppressed with --no-releases:\n%s", outNoRel.String())
+	}
+	if ghHits.Load() != hitsBefore {
+		t.Fatalf("expected 0 GitHub API requests with --no-releases, got %d", ghHits.Load()-hitsBefore)
+	}
+}
+
+func TestM2AcceptanceRepositoryArtifactsAndInvariants(t *testing.T) {
+	root := filepath.Join("..", "..")
+
+	readRepoFile := func(rel string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("expected %s to exist and be readable: %v", rel, err)
+		}
+		return string(b)
+	}
+
+	// 1. Rule documentation: docs/rules/RELEASE_NOTES_ADVISORY.md
+	ruleDoc := readRepoFile(filepath.Join("docs", "rules", "RELEASE_NOTES_ADVISORY.md"))
+	for _, req := range []string{"RELEASE_NOTES_ADVISORY", "MEDIUM", "INFO", "--no-releases", "Scope note"} {
+		if !strings.Contains(ruleDoc, req) {
+			t.Errorf("docs/rules/RELEASE_NOTES_ADVISORY.md missing required content %q", req)
+		}
+	}
+	for _, forbidden := range []string{"safe to update", "prevents all broken updates"} {
+		if strings.Contains(strings.ToLower(ruleDoc), forbidden) {
+			t.Errorf("docs/rules/RELEASE_NOTES_ADVISORY.md violates scope honesty invariant by containing %q", forbidden)
+		}
+	}
+
+	// 2. Composite GitHub Action: action.yml
+	actionYML := readRepoFile("action.yml")
+	for _, req := range []string{
+		"using: \"composite\"",
+		"git fetch --no-tags --depth=1 origin",
+		"--git-base",
+		"Checked by",
+		"dockflight-sticky-comment",
+		"steps.run_check.outputs.exit_code",
+	} {
+		if !strings.Contains(actionYML, req) {
+			t.Errorf("action.yml missing required step/marker %q", req)
+		}
+	}
+	for _, forbidden := range []string{"safe to update", "prevents all broken updates"} {
+		if strings.Contains(strings.ToLower(actionYML), forbidden) {
+			t.Errorf("action.yml violates scope honesty invariant by containing %q", forbidden)
+		}
+	}
+
+	// 3. Action smoke workflow: .github/workflows/action-smoke.yml
+	smokeYML := readRepoFile(filepath.Join(".github", "workflows", "action-smoke.yml"))
+	for _, req := range []string{"uses: ./", "testdata/compose/noop.yml"} {
+		if !strings.Contains(smokeYML, req) {
+			t.Errorf(".github/workflows/action-smoke.yml missing required entry %q", req)
+		}
+	}
+
+	// 4. Demo tape: demo/postgres18.tape
+	tape := readRepoFile(filepath.Join("demo", "postgres18.tape"))
+	if !strings.Contains(tape, "docs/assets/demo.gif") {
+		t.Errorf("demo/postgres18.tape missing Output docs/assets/demo.gif")
+	}
+
+	// 5. Public launch README.md + scope honesty invariant
+	readme := readRepoFile("README.md")
+	for _, req := range []string{
+		"docs/assets/demo.gif",
+		"--no-releases",
+		"RELEASE_NOTES_ADVISORY",
+		"Checked:",
+		"Not checked:",
+	} {
+		if !strings.Contains(readme, req) {
+			t.Errorf("README.md missing required launch content %q", req)
+		}
+	}
+	for _, forbidden := range []string{"safe to update", "prevents all broken updates"} {
+		if strings.Contains(strings.ToLower(readme), forbidden) {
+			t.Errorf("README.md violates scope honesty invariant by containing %q", forbidden)
+		}
 	}
 }

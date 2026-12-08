@@ -1,0 +1,160 @@
+name: "dockflight — Compose Image Contract Check"
+description: "Diff OCI image metadata contracts against your docker-compose.yml on Renovate/Dependabot PRs without pulling layers."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  file:
+    description: "Compose file path (optional; auto-discovers compose.yaml / docker-compose.yml)"
+    required: false
+    default: ""
+  platform:
+    description: "Target container platform (e.g. linux/amd64, linux/arm64)"
+    required: false
+    default: "linux/amd64"
+  strict:
+    description: "Fail check (exit 1) on MEDIUM findings"
+    required: false
+    default: "false"
+  comment-on-pr:
+    description: "Post/update a sticky PR comment when running on pull_request or pull_request_target"
+    required: false
+    default: "true"
+  no-releases:
+    description: "Skip advisory GitHub release-notes lookup (RELEASE_NOTES_ADVISORY)"
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token for release-notes lookup and sticky PR comments"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: "Deterministic dockflight exit code (0, 1, 2, or 3)"
+    value: ${{ steps.run_check.outputs.exit_code }}
+  has-report:
+    description: "Whether dockflight produced a Markdown report"
+    value: ${{ steps.run_check.outputs.has_report }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: false
+
+    - name: Build dockflight
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        GOWORK: "off"
+      run: go build -o "${RUNNER_TEMP}/dockflight" ./cmd/dockflight
+
+    - name: Fetch base commit for shallow clones
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      run: |
+        if [ -n "${BASE_SHA}" ] && [ "${BASE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+          git fetch --no-tags --depth=1 origin "${BASE_SHA}" || true
+        fi
+
+    - name: Run dockflight check
+      id: run_check
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_FILE: ${{ inputs.file }}
+        INPUT_PLATFORM: ${{ inputs.platform }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_NO_RELEASES: ${{ inputs.no-releases }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      run: |
+        if [ -z "${BASE_SHA}" ] || [ "${BASE_SHA}" = "0000000000000000000000000000000000000000" ]; then
+          echo "::notice title=dockflight::No base commit SHA available for this event (${GITHUB_EVENT_NAME}); skipping check."
+          {
+            echo "has_report=false"
+            echo "exit_code=0"
+          } >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        set +e
+        ARGS=("check" "--git-base" "${BASE_SHA}" "--platform" "${INPUT_PLATFORM}" "--format" "markdown")
+        if [ -n "${INPUT_FILE}" ]; then
+          ARGS+=("-f" "${INPUT_FILE}")
+        fi
+        if [ "${INPUT_STRICT}" = "true" ]; then
+          ARGS+=("--strict")
+        fi
+        if [ "${INPUT_NO_RELEASES}" = "true" ]; then
+          ARGS+=("--no-releases")
+        fi
+        "${RUNNER_TEMP}/dockflight" "${ARGS[@]}" > "${RUNNER_TEMP}/dockflight-report.md" 2> "${RUNNER_TEMP}/dockflight-stderr.log"
+        EXIT_CODE=$?
+
+        if [ "${EXIT_CODE}" -eq 3 ] || [ ! -s "${RUNNER_TEMP}/dockflight-report.md" ]; then
+          if [ -s "${RUNNER_TEMP}/dockflight-stderr.log" ]; then
+            cat "${RUNNER_TEMP}/dockflight-stderr.log" >&2
+          fi
+          {
+            echo "has_report=false"
+            echo "exit_code=${EXIT_CODE}"
+          } >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        {
+          echo ""
+          echo '<sub>Checked by <a href="https://github.com/faizaanp/dockflight">dockflight</a></sub>'
+        } >> "${RUNNER_TEMP}/dockflight-report.md"
+        cat "${RUNNER_TEMP}/dockflight-report.md"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${RUNNER_TEMP}/dockflight-report.md" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+        if [ -s "${RUNNER_TEMP}/dockflight-stderr.log" ]; then
+          cat "${RUNNER_TEMP}/dockflight-stderr.log" >&2
+        fi
+        {
+          echo "has_report=true"
+          echo "exit_code=${EXIT_CODE}"
+        } >> "${GITHUB_OUTPUT}"
+        exit 0
+
+    - name: Upsert sticky PR comment
+      if: (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && inputs.comment-on-pr == 'true' && steps.run_check.outputs.exit_code != '3' && steps.run_check.outputs.has_report == 'true'
+      continue-on-error: true
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          const path = require('path');
+          const marker = '<!-- dockflight-sticky-comment -->';
+          const report = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'dockflight-report.md'), 'utf8');
+          const body = `${marker}\n${report}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find((c) => c.body && c.body.includes(marker) && c.user && c.user.type === 'Bot');
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+          } catch (err) {
+            if (err && err.status === 403) {
+              core.warning('Skipping sticky PR comment: GITHUB_TOKEN lacks pull-requests: write permission (common on Dependabot or fork PRs).');
+              return;
+            }
+            throw err;
+          }
+
+    - name: Enforce dockflight exit code
+      shell: bash
+      run: exit "${{ steps.run_check.outputs.exit_code }}"

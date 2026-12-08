@@ -61,22 +61,22 @@ func renderTable(w io.Writer, report diff.Report, color bool) error {
 				sym = "!"
 				badge = highStyle.Render(badge)
 			}
-			scope := fmt.Sprintf("(%s -> %s)", f.OldRef, f.NewRef)
+			scope := fmt.Sprintf("(%s -> %s)", sanitizeLine(f.OldRef), sanitizeLine(f.NewRef))
 			if f.Service != "" {
-				scope = fmt.Sprintf("%s (%s -> %s)", f.Service, f.OldRef, f.NewRef)
+				scope = fmt.Sprintf("%s (%s -> %s)", sanitizeLine(f.Service), sanitizeLine(f.OldRef), sanitizeLine(f.NewRef))
 			}
-			fmt.Fprintf(&b, "%s %s %s — %s\n", sym, badge, scope, f.RuleID)
+			fmt.Fprintf(&b, "%s %s %s — %s\n", sym, badge, scope, sanitizeLine(f.RuleID))
 			for _, ev := range f.Evidence {
-				fmt.Fprintf(&b, "  • %s\n", ev)
+				fmt.Fprintf(&b, "  • %s\n", sanitizeLine(ev))
 			}
 			if f.ComposeCollide != "" {
-				fmt.Fprintf(&b, "  • Collides with %s\n", f.ComposeCollide)
+				fmt.Fprintf(&b, "  • Collides with %s\n", sanitizeLine(f.ComposeCollide))
 			}
-			fmt.Fprintf(&b, "  → Impact: %s\n", f.Impact)
+			fmt.Fprintf(&b, "  → Impact: %s\n", sanitizeLine(f.Impact))
 			if f.Fix != "" {
-				fmt.Fprintf(&b, "  → Fix: %s\n", f.Fix)
+				fmt.Fprintf(&b, "  → Fix: %s\n", sanitizeLine(f.Fix))
 			}
-			fmt.Fprintf(&b, "  → Docs: %s\n\n", f.DocsURL)
+			fmt.Fprintf(&b, "  → Docs: %s\n\n", sanitizeLine(f.DocsURL))
 		}
 	}
 

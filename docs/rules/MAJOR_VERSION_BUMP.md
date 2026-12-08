@@ -6,9 +6,9 @@
 
 ## When It Triggers
 
-Triggers in Compose mode when `oldRef` and `newRef` share the same normalized repository identity (for example, `library/postgres`) and strict semver major-version parsing finds `newMajor > oldMajor` (stripping leading `v`/`V` and flavor suffixes like `-alpine` or `-bookworm`).
+Triggers in both Compose (`dockflight check`) and standalone (`dockflight diff`) modes when `oldRef` and `newRef` share the same normalized repository identity (for example, `library/postgres`) and strict semver major-version parsing finds `newMajor > oldMajor` (stripping leading `v`/`V` and flavor suffixes like `-alpine` or `-bookworm`).
 
-Calendar-versioned tags (such as `2025.12` -> `2026.01`, or compact dates like `20260101`), `:latest`, unparseable tags, and cross-repository switches (handled by `IMAGE_REPO_CHANGED`) are skipped.
+Calendar-versioned tags (such as `2025.12` -> `2026.01`, `24.04` -> `26.04`, `ubuntu:24.10`, or compact dates like `20260101`), `:latest`, unparseable tags, and cross-repository switches (handled by `IMAGE_REPO_CHANGED`) are skipped.
 
 ## Real-World Example
 

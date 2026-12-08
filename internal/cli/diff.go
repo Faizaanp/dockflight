@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"io"
 
 	"github.com/faizaanp/dockflight/internal/diff"
@@ -15,6 +18,12 @@ func newDiffCmd(gf *GlobalFlags, stdout, _ io.Writer) *cobra.Command {
 		Short: "Raw OCI contract diff between any two image references (no Compose file)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := output.ValidateFormat(gf.Format); err != nil {
+				return err
+			}
+			if gf.Timeout < 0 {
+				return fmt.Errorf("invalid --timeout %s: must be >= 0", gf.Timeout)
+			}
 			plat := oci.DefaultPlatform()
 			if gf.Platform != "" {
 				var err error
@@ -23,16 +32,32 @@ func newDiffCmd(gf *GlobalFlags, stdout, _ io.Writer) *cobra.Command {
 					return err
 				}
 			}
-			client, err := oci.NewClient(oci.ClientOptions{Platform: plat, NoCache: gf.NoCache})
+			ctx := cmd.Context()
+			if gf.Timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, gf.Timeout)
+				defer cancel()
+			}
+			client, err := oci.NewClient(oci.ClientOptions{
+				Platform:  plat,
+				NoCache:   gf.NoCache,
+				UserAgent: "dockflight/" + Version,
+			})
 			if err != nil {
 				return err
 			}
-			oldSnap, err := client.FetchSnapshot(cmd.Context(), args[0])
+			oldSnap, err := client.FetchSnapshot(ctx, args[0])
 			if err != nil {
+				if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				}
 				return err
 			}
-			newSnap, err := client.FetchSnapshot(cmd.Context(), args[1])
+			newSnap, err := client.FetchSnapshot(ctx, args[1])
 			if err != nil {
+				if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				}
 				return err
 			}
 			findings := diff.Evaluate(oldSnap, newSnap, nil)

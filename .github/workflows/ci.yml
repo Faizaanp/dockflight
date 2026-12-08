@@ -25,6 +25,18 @@ jobs:
             echo "FATAL: path/filepath is forbidden in internal/diff (breaks container POSIX paths on Windows)"
             exit 1
           fi
+      - name: Check gofmt
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "FATAL: files not gofmt'd:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Check go.mod tidy
+        shell: bash
+        run: go mod tidy -diff
       - name: Vet
         run: go vet ./...
       - name: Unit & Integration Tests

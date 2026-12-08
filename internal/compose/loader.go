@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,14 +74,84 @@ func parseEnvKeysOnly(filePath string) (map[string]bool, error) {
 			line = strings.TrimSpace(strings.TrimPrefix(line, "export"))
 		}
 		if k, _, ok := strings.Cut(line, "="); ok {
-			if key := strings.TrimSpace(k); key != "" {
+			if key := strings.TrimSpace(k); isValidEnvKey(key) {
 				keys[key] = true
 			}
-		} else if line != "" {
+		} else if isValidEnvKey(line) {
 			keys[line] = true
 		}
 	}
 	return keys, sc.Err()
+}
+
+func isValidEnvKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+				return false
+			}
+		} else {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+var composeVarExprRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:[:?][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+
+func collectUnsetVolumeSourceVars(rawModel map[string]any, definedKeys map[string]bool) []string {
+	svcsMap, ok := rawModel["services"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	addVars := func(s string) {
+		for _, m := range composeVarExprRe.FindAllStringSubmatch(s, -1) {
+			name := m[1]
+			if name == "" {
+				name = m[2]
+			}
+			if name == "" || seen[name] || definedKeys[name] {
+				continue
+			}
+			if _, exists := os.LookupEnv(name); exists {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, rawSvcAny := range svcsMap {
+		svcMap, ok := rawSvcAny.(map[string]any)
+		if !ok {
+			continue
+		}
+		vols, ok := svcMap["volumes"].([]any)
+		if !ok {
+			continue
+		}
+		for _, v := range vols {
+			switch vt := v.(type) {
+			case string:
+				if src, _, hasColon := strings.Cut(vt, ":"); hasColon {
+					addVars(src)
+				}
+			case map[string]any:
+				if src, ok := vt["source"].(string); ok {
+					addVars(src)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func extractRawCommand(raw any) []string {
@@ -156,6 +227,7 @@ func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceS
 		cli.WithoutEnvironmentResolution,
 		cli.WithoutLabelsResolution,
 	}
+	loadedEnvPath := ""
 	if opts.EnvFile != "" {
 		envPath := opts.EnvFile
 		if info, statErr := os.Stat(envPath); statErr != nil || info.IsDir() {
@@ -172,11 +244,13 @@ func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceS
 			}
 		}
 		if envPath != "" {
+			loadedEnvPath = envPath
 			pOptsFns = append(pOptsFns, cli.WithEnvFiles(envPath), cli.WithDotEnv)
 		}
 	} else {
 		dotEnv := filepath.Join(wd, ".env")
 		if info, statErr := os.Stat(dotEnv); statErr == nil && !info.IsDir() {
+			loadedEnvPath = dotEnv
 			pOptsFns = append(pOptsFns, cli.WithEnvFiles(dotEnv), cli.WithDotEnv)
 		}
 	}
@@ -186,6 +260,33 @@ func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceS
 		return nil, "", err
 	}
 	proj, err := cli.ProjectFromOptions(ctx, pOpts)
+	if err != nil {
+		definedKeys := map[string]bool{}
+		if loadedEnvPath != "" {
+			if parsed, kErr := parseEnvKeysOnly(loadedEnvPath); kErr == nil {
+				definedKeys = parsed
+			}
+		}
+		if unsetVars := collectUnsetVolumeSourceVars(rawModel, definedKeys); len(unsetVars) > 0 {
+			fallbackEnv := make([]string, 0, len(unsetVars))
+			for _, name := range unsetVars {
+				fallbackEnv = append(fallbackEnv, name+"=./dockflight-unset-env")
+			}
+			retryFns := append([]cli.ProjectOptionsFn(nil), pOptsFns...)
+			retryFns = append(retryFns, cli.WithEnv(fallbackEnv))
+			if retryOpts, rErr := cli.NewProjectOptions(files, retryFns...); rErr == nil {
+				if retryProj, pErr := cli.ProjectFromOptions(ctx, retryOpts); pErr == nil {
+					if loadedEnvPath == "" {
+						fmt.Fprintf(stderr, "note: .env not found; substituted placeholder host paths for unset volume variable(s): %s\n", strings.Join(unsetVars, ", "))
+					} else {
+						fmt.Fprintf(stderr, "note: substituted placeholder host paths for unset volume variable(s) missing from %s: %s\n", filepath.Base(loadedEnvPath), strings.Join(unsetVars, ", "))
+					}
+					proj = retryProj
+					err = nil
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -223,7 +324,11 @@ func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceS
 		sort.Strings(healthDeps[k])
 	}
 
-	displayFile := filepath.Base(files[0])
+	baseNames := make([]string, len(files))
+	for i, f := range files {
+		baseNames[i] = filepath.Base(f)
+	}
+	displayFile := strings.Join(baseNames, ", ")
 	out := make(map[string]*diff.ServiceSpec)
 	for svcName, svc := range proj.Services {
 		if strings.TrimSpace(svc.Image) == "" {

@@ -42,11 +42,22 @@ func ExportGitBaseFiles(ctx context.Context, gitRef string, files []string, wd s
 	repoRoot := normalizeHostPath(string(topOut))
 
 	// Verify gitRef exists locally (catch shallow CI clones with exact remediation).
+	if strings.Trim(gitRef, "0") == "" && gitRef != "" {
+		return nil, func() {}, fmt.Errorf("git base ref %q is an all-zero SHA (no previous commit to compare against)", gitRef)
+	}
 	verifyCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "--verify", gitRef+"^{commit}")
 	if vOut, vErr := verifyCmd.CombinedOutput(); vErr != nil {
+		fetchRemote := "origin"
+		fetchRef := gitRef
+		if !strings.HasPrefix(gitRef, "refs/") {
+			if rem, br, ok := strings.Cut(gitRef, "/"); ok && rem != "" && br != "" {
+				fetchRemote = rem
+				fetchRef = br
+			}
+		}
 		return nil, func() {}, fmt.Errorf(
-			"git base ref %q is not present locally (%s): in shallow CI clones, run `git fetch origin %s --depth=1` or set `fetch-depth: 0` in actions/checkout",
-			gitRef, strings.TrimSpace(string(vOut)), gitRef,
+			"git base ref %q is not present locally (%s): in shallow CI clones, run `git fetch %s %s --depth=1` or set `fetch-depth: 0` in actions/checkout",
+			gitRef, strings.TrimSpace(string(vOut)), fetchRemote, fetchRef,
 		)
 	}
 

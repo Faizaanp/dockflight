@@ -3,7 +3,7 @@
 **Severity:**
 - `HIGH` (Exit code `1`) when a path-like `ENV` default changes (not covered by `DATA_PATH_OUTSIDE_MOUNT`) and either the old or new path overlaps a Compose mount or appears in `command:`.
 - `MEDIUM` (Exit code `0`, or `1` with `--strict`) when a non-path configuration `ENV` default changes (or in standalone `dockflight diff` mode for changed defaults).
-- `INFO` (Exit code `0`) when an unmounted path-like runtime `ENV` (such as `JAVA_HOME` or `PYTHONHOME`) changes without overlapping any mount or `command:`, or when a new `ENV` is added in standalone `dockflight diff` mode.
+- `INFO` (Exit code `0`) when an unmounted path-like runtime `ENV` (such as `JAVA_HOME` or `PYTHONHOME`) changes without overlapping any mount or `command:`, when both old and new data paths of a stateful database stay inside the same Compose mount during a major version bump (where `MAJOR_VERSION_BUMP` is already `HIGH`), or when a new `ENV` is added in standalone `dockflight diff` mode.
 
 ## When It Triggers
 

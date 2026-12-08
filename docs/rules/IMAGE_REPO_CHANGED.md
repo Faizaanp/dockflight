@@ -4,7 +4,7 @@
 
 ## When It Triggers
 
-Triggers in Compose mode when the normalized repository identity of `oldRef` differs from `newRef` (for example, `library/mysql` -> `library/mariadb` or `library/redis` -> `valkey/valkey`). When repositories differ, `MAJOR_VERSION_BUMP` is skipped because tag numbers across different projects are not comparable.
+Triggers in both Compose (`dockflight check`) and standalone (`dockflight diff`) modes when the normalized repository identity of `oldRef` differs from `newRef` (for example, `library/mysql` -> `library/mariadb` or `library/redis` -> `valkey/valkey`). When repositories differ, `MAJOR_VERSION_BUMP` is skipped because tag numbers across different projects are not comparable.
 
 ## Real-World Example
 

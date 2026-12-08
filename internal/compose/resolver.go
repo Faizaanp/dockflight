@@ -31,6 +31,7 @@ func stripTagOrDigest(image string) string {
 
 func ResolveTargetFlagPairs(specs map[string]*diff.ServiceSpec, targets []string) ([]TargetPair, error) {
 	var pairs []TargetPair
+	seen := make(map[string]bool)
 	for _, raw := range targets {
 		svc, targetImg, ok := strings.Cut(raw, "=")
 		svc = strings.TrimSpace(svc)
@@ -45,6 +46,11 @@ func ResolveTargetFlagPairs(specs map[string]*diff.ServiceSpec, targets []string
 		if strings.HasPrefix(targetImg, ":") {
 			targetImg = stripTagOrDigest(spec.Image) + targetImg
 		}
+		dedupKey := svc + "\x00" + targetImg
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
 		pairs = append(pairs, TargetPair{
 			Service: svc,
 			OldRef:  spec.Image,

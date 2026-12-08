@@ -96,7 +96,7 @@ func TestEngineAllMandatoryM1Rules(t *testing.T) {
 
 	oldMountSpec := &ServiceSpec{
 		Name: "db", ComposeFile: "compose.yaml",
-		Mounts: []MountSpec{{Target: "/var/lib/postgresql/data", Type: "volume"}},
+		Mounts:           []MountSpec{{Target: "/var/lib/postgresql/data", Type: "volume"}},
 		ContainerEnvKeys: map[string]bool{}, MappedContainerPorts: map[string]bool{},
 	}
 	f1 := Evaluate(pg17, pg18, oldMountSpec)
@@ -113,7 +113,7 @@ func TestEngineAllMandatoryM1Rules(t *testing.T) {
 	// 2. Postgres 17 -> 18 when new.yml ALREADY updated mount to /var/lib/postgresql -> NO CRITICAL finding!
 	fixedMountSpec := &ServiceSpec{
 		Name: "db", ComposeFile: "compose.yaml",
-		Mounts: []MountSpec{{Target: "/var/lib/postgresql", Type: "volume"}},
+		Mounts:           []MountSpec{{Target: "/var/lib/postgresql", Type: "volume"}},
 		ContainerEnvKeys: map[string]bool{}, MappedContainerPorts: map[string]bool{},
 	}
 	f2 := Evaluate(pg17, pg18, fixedMountSpec)
@@ -375,5 +375,214 @@ func TestEngineSiblingMountBoundaryAndRemainingRules(t *testing.T) {
 	}
 	if code := ComputeExitCode([]ServiceReport{{Service: "cache", Findings: uFindings}}, true); code != 0 {
 		t.Fatalf("UNPINNED_TAG must exit 0 even under --strict, got %d", code)
+	}
+}
+
+func TestEngineAuditRegressions(t *testing.T) {
+	// 1. Remediated Postgres 17 -> 18 (mount /var/lib/postgresql) & 18 -> 19:
+	//    No VOLUME_PATH_CHANGED, ENV_DEFAULT_CHANGED downgraded to INFO with safe migration hint.
+	pg17 := loadConfigFixtureSnap(t, "../../testdata/configs/postgres17.json", "postgres:17", "library/postgres", "17")
+	pg18 := loadConfigFixtureSnap(t, "../../testdata/configs/postgres18.json", "postgres:18", "library/postgres", "18")
+	fixedSpec := &ServiceSpec{
+		Name:             "db",
+		ComposeFile:      "pg-upgrade-fixed.yml",
+		Mounts:           []MountSpec{{Target: "/var/lib/postgresql", Type: "volume"}},
+		ContainerEnvKeys: map[string]bool{"POSTGRES_PASSWORD": true},
+	}
+	fFixed := Evaluate(pg17, pg18, fixedSpec)
+	for _, f := range fFixed {
+		if f.RuleID == "VOLUME_PATH_CHANGED" {
+			t.Fatalf("expected VOLUME_PATH_CHANGED suppressed when new mount covers new VOLUME, got %+v", f)
+		}
+		if f.RuleID == "ENV_DEFAULT_CHANGED" {
+			if f.Severity != SeverityInfo {
+				t.Fatalf("expected INFO ENV_DEFAULT_CHANGED for versioned PGDATA inside mount, got %+v", f)
+			}
+			if strings.Contains(f.Fix, "PGDATA=/var/lib/postgresql/data") {
+				t.Fatalf("must not suggest pinning old PGDATA on major upgrade: %q", f.Fix)
+			}
+		}
+	}
+	if !hasRule(fFixed, "MAJOR_VERSION_BUMP", SeverityHigh) {
+		t.Fatalf("expected HIGH MAJOR_VERSION_BUMP, got %+v", fFixed)
+	}
+
+	// 2. Redis 7 -> 8 (VOLUME /data dropped, WORKDIR still /data) -> INFO, not HIGH
+	r7 := baseSnap("redis:7", "library/redis", "7")
+	r7.Volumes["/data"] = true
+	r7.WorkingDir = "/data"
+	r8 := baseSnap("redis:8", "library/redis", "8")
+	r8.WorkingDir = "/data"
+	fRedis := Evaluate(r7, r8, &ServiceSpec{
+		Name:   "broker",
+		Mounts: []MountSpec{{Target: "/data", Type: "volume"}},
+	})
+	if hasRule(fRedis, "VOLUME_PATH_CHANGED", SeverityHigh) {
+		t.Fatalf("redis 7->8 must not emit HIGH VOLUME_PATH_CHANGED when WORKDIR is still /data: %+v", fRedis)
+	}
+	if !hasRule(fRedis, "VOLUME_PATH_CHANGED", SeverityInfo) {
+		t.Fatalf("expected INFO VOLUME_PATH_CHANGED for redis 7->8 dropped VOLUME metadata, got %+v", fRedis)
+	}
+
+	// 3. M8: Rule 2 grouping must NOT swallow unrelated new VOLUME
+	gOld := baseSnap("db:1", "org/db", "1")
+	gOld.Env["DATA_DIR"] = "/var/lib/app/data"
+	gOld.Volumes["/var/lib/app/data"] = true
+	gNew := baseSnap("db:2", "org/db", "2")
+	gNew.Env["DATA_DIR"] = "/var/lib/app/v2"
+	gNew.Volumes["/var/lib/app"] = true
+	gNew.Volumes["/var/cache/extra"] = true
+	fGroup := Evaluate(gOld, gNew, &ServiceSpec{
+		Name:   "db",
+		Mounts: []MountSpec{{Target: "/var/lib/app/data", Type: "volume"}},
+	})
+	if !hasRule(fGroup, "DATA_PATH_OUTSIDE_MOUNT", SeverityCritical) {
+		t.Fatalf("expected CRITICAL DATA_PATH_OUTSIDE_MOUNT, got %+v", fGroup)
+	}
+	if !hasRule(fGroup, "VOLUME_PATH_CHANGED", SeverityMedium) {
+		t.Fatalf("expected unrelated new VOLUME /var/cache/extra to still emit MEDIUM VOLUME_PATH_CHANGED, got %+v", fGroup)
+	}
+
+	// 4. M9: Rule 6 command overlap must use path-boundary matching (/opt must not match /optimum/bin/app)
+	optOld := baseSnap("app:1", "org/app", "1")
+	optOld.Env["APP_HOME"] = "/opt"
+	optNew := baseSnap("app:2", "org/app", "2")
+	optNew.Env["APP_HOME"] = "/opt2"
+	fOpt := Evaluate(optOld, optNew, &ServiceSpec{
+		Name:               "app",
+		HasExplicitCommand: true,
+		CommandArgs:        []string{"/optimum/bin/app"},
+	})
+	if hasRule(fOpt, "ENV_DEFAULT_CHANGED", SeverityHigh) {
+		t.Fatalf("/opt must not match /optimum/bin/app in command args: %+v", fOpt)
+	}
+
+	// 5. M10: DATABASE_URL and METADATA_HOST must be MEDIUM (config vars), not downgraded to INFO
+	urlOld := baseSnap("app:1", "org/app", "1")
+	urlOld.Env["DATABASE_URL"] = "postgres://localhost:5432/old"
+	urlOld.Env["METADATA_HOST"] = "meta-v1"
+	urlNew := baseSnap("app:2", "org/app", "2")
+	urlNew.Env["DATABASE_URL"] = "postgres://localhost:5432/new"
+	urlNew.Env["METADATA_HOST"] = "meta-v2"
+	fURL := Evaluate(urlOld, urlNew, &ServiceSpec{Name: "app"})
+	medCount := 0
+	for _, f := range fURL {
+		if f.RuleID == "ENV_DEFAULT_CHANGED" && f.Severity == SeverityMedium {
+			medCount++
+		}
+	}
+	if medCount != 2 {
+		t.Fatalf("expected 2 MEDIUM ENV_DEFAULT_CHANGED for DATABASE_URL and METADATA_HOST, got %+v", fURL)
+	}
+
+	// 6. M11: Rule 10 detects --config=./prod.yml and bare filenames like app.jar
+	wOld := baseSnap("app:1", "org/app", "1")
+	wOld.WorkingDir = "/app"
+	wNew := baseSnap("app:2", "org/app", "2")
+	wNew.WorkingDir = "/srv"
+	if !hasRule(Evaluate(wOld, wNew, &ServiceSpec{Name: "app", CommandArgs: []string{"serve", "--config=./prod.yml"}}), "WORKDIR_CHANGED", SeverityMedium) {
+		t.Fatal("expected MEDIUM WORKDIR_CHANGED for --config=./prod.yml")
+	}
+	if !hasRule(Evaluate(wOld, wNew, &ServiceSpec{Name: "app", CommandArgs: []string{"java", "-jar", "app.jar"}}), "WORKDIR_CHANGED", SeverityMedium) {
+		t.Fatal("expected MEDIUM WORKDIR_CHANGED for bare filename app.jar")
+	}
+
+	// 7. M3 + standalone cosmetics: diff mode emits MAJOR_VERSION_BUMP, IMAGE_REPO_CHANGED, UNPINNED_TAG,
+	//    and suppresses root/0, ""/"/", NONE/absent, "15"/SIGTERM, nil/[]
+	fDiffPG := Evaluate(pg17, pg18, nil)
+	if !hasRule(fDiffPG, "MAJOR_VERSION_BUMP", SeverityHigh) {
+		t.Fatalf("expected standalone diff postgres:17->18 to emit HIGH MAJOR_VERSION_BUMP, got %+v", fDiffPG)
+	}
+	cosOld := baseSnap("app:1", "org/app", "1")
+	cosOld.User = "root"
+	cosOld.WorkingDir = ""
+	cosOld.Entrypoint = nil
+	cosOld.StopSignal = "15"
+	cosOld.Healthcheck = &HealthcheckSpec{Disabled: true}
+	cosNew := baseSnap("app:1.1", "org/app", "1.1")
+	cosNew.User = "0"
+	cosNew.WorkingDir = "/"
+	cosNew.Entrypoint = []string{}
+	cosNew.StopSignal = "SIGTERM"
+	cosNew.Healthcheck = nil
+	if fCos := Evaluate(cosOld, cosNew, nil); len(fCos) != 0 {
+		t.Fatalf("expected 0 cosmetic findings in standalone diff, got %+v", fCos)
+	}
+
+	// 8. 2-digit-year CalVer (ubuntu:24.04 -> 26.04) skipped
+	ubOld := baseSnap("ubuntu:24.04", "library/ubuntu", "24.04")
+	ubNew := baseSnap("ubuntu:26.04", "library/ubuntu", "26.04")
+	for _, f := range Evaluate(ubOld, ubNew, &ServiceSpec{Name: "os"}) {
+		if f.RuleID == "MAJOR_VERSION_BUMP" {
+			t.Fatalf("ubuntu 24.04->26.04 CalVer must not trigger MAJOR_VERSION_BUMP: %+v", f)
+		}
+	}
+
+	// 9. PLATFORM_DROPPED preserves variants and deduplicates
+	pDrop := baseSnap("app:2", "org/app", "2")
+	pDrop.TargetPlatform = PlatformSpec{OS: "linux", Arch: "arm64", Variant: "v8"}
+	pDrop.PlatformSupported = false
+	pDrop.AvailablePlatforms = []PlatformSpec{
+		{OS: "linux", Arch: "arm", Variant: "v6"},
+		{OS: "linux", Arch: "arm", Variant: "v7"},
+		{OS: "linux", Arch: "arm", Variant: "v7"},
+	}
+	fDrop := Evaluate(cosOld, pDrop, &ServiceSpec{Name: "app"})
+	if len(fDrop) != 1 || !strings.Contains(fDrop[0].Evidence[0], "linux/arm/v6, linux/arm/v7") {
+		t.Fatalf("expected deduplicated variants in PLATFORM_DROPPED evidence, got %+v", fDrop)
+	}
+
+	// 10. NF1: Sibling VOLUME move /data/db -> /data/store under mount /data MUST NOT be suppressed!
+	sibVolOld := baseSnap("app:1", "org/app", "1")
+	sibVolOld.Volumes["/data/db"] = true
+	sibVolNew := baseSnap("app:2", "org/app", "2")
+	sibVolNew.Volumes["/data/store"] = true
+	fSibVol := Evaluate(sibVolOld, sibVolNew, &ServiceSpec{
+		Name:   "app",
+		Mounts: []MountSpec{{Target: "/data", Type: "volume"}},
+	})
+	if !hasRule(fSibVol, "VOLUME_PATH_CHANGED", SeverityHigh) {
+		t.Fatalf("NF1: /data/db -> /data/store under mount /data must emit HIGH VOLUME_PATH_CHANGED, got %+v", fSibVol)
+	}
+
+	// 11. NF2: Non-stateful app same-mount path-like ENV change stays HIGH even on major bump
+	nsOld := baseSnap("myapp:1", "org/myapp", "1")
+	nsOld.Env["APP_DATA_DIR"] = "/data/v1"
+	nsNew := baseSnap("myapp:2", "org/myapp", "2")
+	nsNew.Env["APP_DATA_DIR"] = "/data/v2"
+	fNS := Evaluate(nsOld, nsNew, &ServiceSpec{
+		Name:   "app",
+		Mounts: []MountSpec{{Target: "/data", Type: "volume"}},
+	})
+	if !hasRule(fNS, "ENV_DEFAULT_CHANGED", SeverityHigh) {
+		t.Fatalf("NF2: non-stateful app same-mount ENV shift must remain HIGH, got %+v", fNS)
+	}
+
+	// 12. NF4: KEY=VALUE and shell-string commands match changed path env
+	shOld := baseSnap("jdk:17", "org/jdk", "17")
+	shOld.Env["JAVA_HOME"] = "/opt/java/17"
+	shNew := baseSnap("jdk:21", "org/jdk", "21")
+	shNew.Env["JAVA_HOME"] = "/opt/java/21"
+	if !hasRule(Evaluate(shOld, shNew, &ServiceSpec{
+		Name:               "app",
+		HasExplicitCommand: true,
+		CommandArgs:        []string{"sh", "-c", "JAVA_HOME=/opt/java/17 /opt/java/17/bin/java -jar app.jar"},
+	}), "ENV_DEFAULT_CHANGED", SeverityHigh) {
+		t.Fatal("NF4: expected HIGH ENV_DEFAULT_CHANGED for shell-string command referencing /opt/java/17")
+	}
+
+	// 13. PGDATA-pin: pinning PGDATA in environment: on old /var/lib/postgresql/data mount downgrades VOLUME_PATH_CHANGED to INFO
+	pinnedSpec := &ServiceSpec{
+		Name:             "db",
+		ComposeFile:      "compose.yaml",
+		Mounts:           []MountSpec{{Target: "/var/lib/postgresql/data", Type: "volume"}},
+		ContainerEnvKeys: map[string]bool{"PGDATA": true},
+	}
+	fPinned := Evaluate(pg17, pg18, pinnedSpec)
+	if hasRule(fPinned, "VOLUME_PATH_CHANGED", SeverityHigh) || hasRule(fPinned, "VOLUME_PATH_CHANGED", SeverityMedium) {
+		t.Fatalf("expected PGDATA-pinned Postgres 17->18 to downgrade VOLUME_PATH_CHANGED to INFO, got %+v", fPinned)
+	}
+	if !hasRule(fPinned, "VOLUME_PATH_CHANGED", SeverityInfo) {
+		t.Fatalf("expected INFO VOLUME_PATH_CHANGED for PGDATA-pinned upgrade, got %+v", fPinned)
 	}
 }

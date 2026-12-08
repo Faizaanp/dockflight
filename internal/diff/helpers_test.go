@@ -46,10 +46,20 @@ func TestSemverAndCalVerAndStatefulRepo(t *testing.T) {
 	if !ok17 || !ok18 || maj17 != 17 || maj18 != 18 {
 		t.Fatalf("expected 17 and 18, got (%d,%v) (%d,%v)", maj17, ok17, maj18, ok18)
 	}
-	for _, nonSemver := range []string{"2026.01.1", "1999.1", "20260101", "latest", ""} {
+	for _, nonSemver := range []string{"2026.01.1", "1999.1", "20260101", "24.04", "latest", ""} {
 		if _, ok := parseStrictMajor(nonSemver); ok {
 			t.Fatalf("expected %q to be skipped by strict semver major parser", nonSemver)
 		}
+	}
+	// NF5: 17.10 and 20.10 must parse as SemVer majors on non-CalVer repos; ubuntu:24.10 is CalVer
+	if m, ok := parseStrictMajorForRepo("library/postgres", "17.10"); !ok || m != 17 {
+		t.Fatalf("expected postgres:17.10 to parse as major 17, got (%d,%v)", m, ok)
+	}
+	if m, ok := parseStrictMajorForRepo("library/node", "20.10"); !ok || m != 20 {
+		t.Fatalf("expected node:20.10 to parse as major 20, got (%d,%v)", m, ok)
+	}
+	if _, ok := parseStrictMajorForRepo("library/ubuntu", "24.10"); ok {
+		t.Fatal("expected ubuntu:24.10 to be skipped as YY.MM CalVer")
 	}
 	if !isStatefulDatabaseRepo("library/postgres") || !isStatefulDatabaseRepo("bitnami/valkey") {
 		t.Fatal("expected postgres and valkey to match stateful DB allowlist")

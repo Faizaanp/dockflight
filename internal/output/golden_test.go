@@ -232,3 +232,46 @@ func TestTableColorRendering(t *testing.T) {
 		t.Fatalf("unexpected colored table output:\n%s", out)
 	}
 }
+
+func TestUntrustedMetadataSanitization(t *testing.T) {
+	rep := diff.Report{
+		Mode:        "check",
+		ComposePath: "compose.yaml",
+		Platform:    "linux/amd64",
+		Services: []diff.ServiceReport{{
+			Service: "web",
+			OldRef:  "app:1",
+			NewRef:  "app:2",
+			Findings: []diff.Finding{{
+				RuleID:   "ENV_DEFAULT_CHANGED",
+				Severity: diff.SeverityMedium,
+				Service:  "web",
+				OldRef:   "app:1",
+				NewRef:   "app:2",
+				Evidence: []string{"ENV FOO changed: a -> b\n✗ [CRITICAL] spoofed\x1b[31m<script>alert(1)</script>"},
+				Impact:   "impact <!-- hidden -->",
+				DocsURL:  diff.DocsURLFor("ENV_DEFAULT_CHANGED"),
+			}},
+		}},
+		ExitCode: 0,
+	}
+
+	var tblBuf, mdBuf bytes.Buffer
+	if err := Render(&tblBuf, "table", rep, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(tblBuf.String(), "\x1b") || strings.Contains(tblBuf.String(), "\n✗ [CRITICAL] spoofed") {
+		t.Fatalf("table output did not sanitize newline/ANSI:\n%s", tblBuf.String())
+	}
+
+	if err := Render(&mdBuf, "markdown", rep, false); err != nil {
+		t.Fatal(err)
+	}
+	md := mdBuf.String()
+	if strings.Contains(md, "<script>") || strings.Contains(md, "<!-- hidden -->") {
+		t.Fatalf("markdown output did not escape HTML tags/comments:\n%s", md)
+	}
+	if !strings.Contains(md, "&lt;script>") || !strings.Contains(md, "a -> b") {
+		t.Fatalf("markdown output should escape '<' while preserving '->':\n%s", md)
+	}
+}

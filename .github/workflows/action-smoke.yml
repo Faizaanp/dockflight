@@ -1,0 +1,58 @@
+name: Action Smoke Test
+
+on: [pull_request]
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        with:
+          file: testdata/compose/noop.yml
+          comment-on-pr: "false"
+
+  consumer-repo-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: action-src
+      - name: Initialize unrelated consumer Go repo with Postgres 17 -> 18 break
+        shell: bash
+        run: |
+          mkdir -p consumer
+          cd consumer
+          git init -b main
+          git config user.email "ci@example.com"
+          git config user.name "CI"
+          printf 'module example.com/consumer\n\ngo 1.25\n' > go.mod
+          cp ../action-src/testdata/compose/pg-upgrade.yml compose.yaml
+          git add .
+          git commit -m "base"
+          sed -i 's/postgres:17/postgres:18/' compose.yaml
+          git add compose.yaml
+          git commit -m "bump postgres to 18 without updating mount"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: action-src/go.mod
+      - name: Verify Action build works from unrelated consumer module
+        shell: bash
+        working-directory: action-src
+        env:
+          GOWORK: "off"
+        run: go build -o "${RUNNER_TEMP}/dockflight-consumer-test" ./cmd/dockflight
+      - name: Verify binary catches Postgres 18 break with exit code 2
+        shell: bash
+        working-directory: consumer
+        run: |
+          set +e
+          "${RUNNER_TEMP}/dockflight-consumer-test" check --git-base HEAD~1 --no-releases --format markdown
+          RC=$?
+          if [ "${RC}" -ne 2 ]; then
+            echo "Expected exit code 2 for Postgres 18 break, got ${RC}"
+            exit 1
+          fi

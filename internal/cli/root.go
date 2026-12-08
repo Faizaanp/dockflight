@@ -5,16 +5,22 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
 )
+
+// Version is the semantic version reported by --version and HTTP User-Agent.
+var Version = "v0.2.0"
 
 type GlobalFlags struct {
 	Format      string
 	Platform    string
 	Strict      bool
 	NoCache     bool
+	NoReleases  bool
 	Concurrency int
+	Timeout     time.Duration
 }
 
 type codedError struct {
@@ -37,6 +43,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	root := &cobra.Command{
 		Use:           "dockflight",
 		Short:         "Compose-aware OCI image-contract diff, run before you update",
+		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -46,7 +53,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	root.PersistentFlags().StringVar(&gf.Platform, "platform", "", "Target container platform (default linux/<GOARCH>)")
 	root.PersistentFlags().BoolVar(&gf.Strict, "strict", false, "Exit 1 on MEDIUM findings")
 	root.PersistentFlags().BoolVar(&gf.NoCache, "no-cache", false, "Bypass local digest cache")
+	root.PersistentFlags().BoolVar(&gf.NoReleases, "no-releases", false, "Skip advisory GitHub release-notes lookup")
 	root.PersistentFlags().IntVar(&gf.Concurrency, "concurrency", 4, "Max concurrent registry checks")
+	root.PersistentFlags().DurationVar(&gf.Timeout, "timeout", 60*time.Second, "Overall command timeout (0 disables)")
 
 	root.AddCommand(newDiffCmd(gf, stdout, stderr), newCheckCmd(gf, stdout, stderr))
 	root.SetArgs(args)

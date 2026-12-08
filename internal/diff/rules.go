@@ -8,16 +8,28 @@ import (
 	"strings"
 )
 
+func formatPlatformSpec(p PlatformSpec) string {
+	if p.Variant != "" {
+		return fmt.Sprintf("%s/%s/%s", p.OS, p.Arch, p.Variant)
+	}
+	return fmt.Sprintf("%s/%s", p.OS, p.Arch)
+}
+
 func evalPlatformDropped(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) Finding {
 	svc := ""
 	if spec != nil {
 		svc = spec.Name
 	}
-	target := fmt.Sprintf("%s/%s", newSnap.TargetPlatform.OS, newSnap.TargetPlatform.Arch)
+	target := formatPlatformSpec(newSnap.TargetPlatform)
 	var avail []string
+	seen := map[string]bool{}
 	for _, p := range newSnap.AvailablePlatforms {
 		if p.OS != "" {
-			avail = append(avail, fmt.Sprintf("%s/%s", p.OS, p.Arch))
+			fp := formatPlatformSpec(p)
+			if !seen[fp] {
+				seen[fp] = true
+				avail = append(avail, fp)
+			}
 		}
 	}
 	ev := fmt.Sprintf("Target platform %s is missing from %s (available: %s)", target, newSnap.Ref, dispEmpty(strings.Join(avail, ", "), "none"))
@@ -32,6 +44,13 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	groupedOldVols := map[string]bool{}
 	groupedNewVols := map[string]bool{}
 	rule2FiredKeys := map[string]bool{}
+
+	oldRepo := normalizeRepoIdentity(oldSnap)
+	newRepo := normalizeRepoIdentity(newSnap)
+	sameRepo := oldRepo == newRepo
+	oldMaj, okMajO := parseStrictMajorForRepo(oldRepo, oldSnap.Tag)
+	newMaj, okMajN := parseStrictMajorForRepo(newRepo, newSnap.Tag)
+	isMajorBump := sameRepo && okMajO && okMajN && newMaj > oldMaj
 
 	var oldVolList, newVolList []string
 	for v := range oldSnap.Volumes {
@@ -62,7 +81,7 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 				if !newSnap.Volumes[oldV] && isWithinMount(oldV, oldMnt.Target) {
 					groupedOldVols[oldV] = true
 					for _, newV := range newVolList {
-						if !oldSnap.Volumes[newV] {
+						if !oldSnap.Volumes[newV] && (isWithinMount(nv, newV) || isWithinMount(newV, nv)) {
 							groupedNewVols[newV] = true
 							ev = append(ev, fmt.Sprintf("Declared VOLUME changed: %s -> %s", oldV, newV))
 						}
@@ -83,9 +102,70 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	}
 
 	// Rule 3: VOLUME_PATH_CHANGED (skipping volumes already grouped into Rule 2)
+	hasAnyAddedVol := false
+	for _, nv := range newVolList {
+		if !oldSnap.Volumes[nv] {
+			hasAnyAddedVol = true
+			break
+		}
+	}
 	for _, ov := range oldVolList {
 		if !newSnap.Volumes[ov] && !groupedOldVols[ov] {
 			if mnt, ok := matchingMount(ov, spec.Mounts); ok {
+				// NF1: Suppress ONLY when a new declared VOLUME is a true parent replacement
+				// covering the old VOLUME AND covered by the same Compose mount
+				// (e.g. Postgres 17->18: /var/lib/postgresql/data ⊂ /var/lib/postgresql).
+				// Sibling moves like /data/db -> /data/store under mount /data are NOT suppressed.
+				coveredByParentReplacement := false
+				var parentReplacementVol string
+				for _, nv := range newVolList {
+					if !oldSnap.Volumes[nv] && isWithinMount(ov, nv) {
+						parentReplacementVol = nv
+						if isWithinMount(nv, mnt.Target) {
+							coveredByParentReplacement = true
+							break
+						}
+					}
+				}
+				if coveredByParentReplacement {
+					continue
+				}
+				// If the user explicitly pinned a path-like ENV key (e.g. PGDATA=/var/lib/postgresql/data)
+				// whose old path is covered by this mount while the image generalized the VOLUME to a parent
+				// directory, emit INFO instead of a false-positive HIGH + MEDIUM.
+				if parentReplacementVol != "" {
+					pinnedKey := ""
+					for _, k := range unionKeys(oldSnap.Env, newSnap.Env) {
+						if spec.ContainerEnvKeys[k] && !isIgnoredEnvKey(k) {
+							if ovEnv, okO := oldSnap.Env[k]; okO && isPathLikeEnv(k, ovEnv) && isWithinMount(ovEnv, mnt.Target) {
+								pinnedKey = k
+								break
+							}
+						}
+					}
+					if pinnedKey != "" {
+						groupedNewVols[parentReplacementVol] = true
+						out = append(out, makeFinding("VOLUME_PATH_CHANGED", SeverityInfo, spec.Name, oldSnap, newSnap,
+							fmt.Sprintf("Image generalized VOLUME %s to %s (pinned via %s)", ov, parentReplacementVol, pinnedKey),
+							[]string{fmt.Sprintf("Image replaced VOLUME %s with %s while `%s` is pinned in Compose", ov, parentReplacementVol, pinnedKey)},
+							fmt.Sprintf("volumes mount `%s` with explicit `%s` override", mnt.Target, pinnedKey),
+							"Your explicit environment override keeps data in the mounted path; Docker may still create an anonymous volume for the parent path if not migrated.",
+							fmt.Sprintf("When ready, migrate your mount target to `%s` and remove the `%s` pin.", parentReplacementVol, pinnedKey)))
+						continue
+					}
+				}
+				// NF3: If the image dropped VOLUME metadata without adding any new VOLUME
+				// while keeping WORKDIR inside the user's mount (e.g. Redis 7 -> 8 keeping WORKDIR /data),
+				// downgrade to INFO.
+				if !hasAnyAddedVol && newSnap.WorkingDir != "" && isWithinMount(newSnap.WorkingDir, mnt.Target) {
+					out = append(out, makeFinding("VOLUME_PATH_CHANGED", SeverityInfo, spec.Name, oldSnap, newSnap,
+						fmt.Sprintf("Image stopped declaring VOLUME %s (WORKDIR still %s)", ov, newSnap.WorkingDir),
+						[]string{fmt.Sprintf("Image no longer declares VOLUME %s, but WORKDIR remains %s inside mount %s", ov, newSnap.WorkingDir, mnt.Target)},
+						fmt.Sprintf("volumes mount `%s`", mnt.Target),
+						"Your Compose mount still persists this path; the image only dropped the Dockerfile VOLUME declaration.",
+						fmt.Sprintf("No mount change needed if data remains in `%s`; check upstream release notes to confirm.", newSnap.WorkingDir)))
+					continue
+				}
 				out = append(out, makeFinding("VOLUME_PATH_CHANGED", SeverityHigh, spec.Name, oldSnap, newSnap,
 					fmt.Sprintf("Mounted image VOLUME %s removed", ov),
 					[]string{fmt.Sprintf("Image no longer declares VOLUME %s", ov)},
@@ -109,7 +189,7 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	}
 
 	// Rule 4: USER_UID_CHANGED
-	if oldSnap.User != newSnap.User && !spec.HasExplicitUser && len(spec.Mounts) > 0 {
+	if normUser(oldSnap.User) != normUser(newSnap.User) && !spec.HasExplicitUser && len(spec.Mounts) > 0 {
 		sev := SeverityHigh
 		for _, m := range spec.Mounts {
 			if m.Type == "bind" {
@@ -131,7 +211,7 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	}
 
 	// Rule 5: ENTRYPOINT_CHANGED (ComposeCollide NEVER prints raw CommandArgs values)
-	if !reflect.DeepEqual(oldSnap.Entrypoint, newSnap.Entrypoint) {
+	if !stringSlicesEqual(oldSnap.Entrypoint, newSnap.Entrypoint) {
 		sev := SeverityInfo
 		collide := ""
 		if spec.HasExplicitEntrypoint {
@@ -149,7 +229,6 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	}
 
 	// Rule 6 & 7: ENV_DEFAULT_CHANGED & ENV_DEFAULT_REMOVED
-	cmdJoined := strings.Join(spec.CommandArgs, " ")
 	for _, k := range unionKeys(oldSnap.Env, newSnap.Env) {
 		if isIgnoredEnvKey(k) || spec.ContainerEnvKeys[k] || rule2FiredKeys[k] {
 			continue
@@ -158,11 +237,24 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 		nv, okN := newSnap.Env[k]
 		if okO && okN && ov != nv {
 			sev := SeverityMedium
+			impact := "Container will inherit the new upstream default value."
+			fix := fmt.Sprintf("Set `%s=%s` in `environment:` if you depend on the previous default.", k, ov)
 			if isPathLikeEnv(k, nv) || isPathLikeEnv(k, ov) {
-				_, mO := matchingMount(ov, spec.Mounts)
-				_, mN := matchingMount(nv, spec.Mounts)
-				inCmd := (ov != "" && strings.Contains(cmdJoined, ov)) || (nv != "" && strings.Contains(cmdJoined, nv))
-				if mO || mN || inCmd {
+				oldMnt, mO := matchingMount(ov, spec.Mounts)
+				newMnt, mN := matchingMount(nv, spec.Mounts)
+				inCmd := commandReferencesPath(spec.CommandArgs, ov) || commandReferencesPath(spec.CommandArgs, nv)
+				if mO && mN && oldMnt.Target == newMnt.Target && !inCmd && isMajorBump && isStatefulDatabaseRepo(newRepo) {
+					// NF2: Scoped to stateful databases where MAJOR_VERSION_BUMP is already HIGH:
+					// both old and new data paths remain inside the same Compose mount during a major upgrade
+					// (e.g. Postgres 17->18 fixed mount /var/lib/postgresql or 18->19 versioned subdir).
+					sev = SeverityInfo
+					impact = fmt.Sprintf("Both old and new %s paths remain inside mount %s (versioned subdirectory change during major upgrade).", k, newMnt.Target)
+					if k == "PGDATA" {
+						fix = "Follow upstream Postgres major-upgrade steps (e.g. pg_dumpall/restore or pg_upgrade) rather than pinning the previous major's PGDATA directory."
+					} else {
+						fix = fmt.Sprintf("Follow upstream major-upgrade migration steps for %s rather than pinning the previous major's %s path.", newRepo, k)
+					}
+				} else if mO || mN || inCmd {
 					sev = SeverityHigh
 				} else {
 					sev = SeverityInfo // Keeps unmounted JAVA_HOME / PYTHONHOME quiet.
@@ -172,8 +264,7 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 				fmt.Sprintf("Env default %s changed", k),
 				[]string{fmt.Sprintf("ENV %s changed: %s -> %s", k, ov, nv)},
 				fmt.Sprintf("`%s` is not overridden in `environment:` or `env_file:`", k),
-				"Container will inherit the new upstream default value.",
-				fmt.Sprintf("Set `%s=%s` in `environment:` if you depend on the previous default.", k, ov)))
+				impact, fix))
 		} else if okO && !okN {
 			out = append(out, makeFinding("ENV_DEFAULT_REMOVED", SeverityMedium, spec.Name, oldSnap, newSnap,
 				fmt.Sprintf("Env default %s removed", k),
@@ -202,7 +293,7 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	}
 
 	// Rule 9: HEALTHCHECK_CHANGED
-	if len(spec.HealthDependents) > 0 && !reflect.DeepEqual(oldSnap.Healthcheck, newSnap.Healthcheck) {
+	if len(spec.HealthDependents) > 0 && !healthcheckEqual(oldSnap.Healthcheck, newSnap.Healthcheck) {
 		removed := oldSnap.Healthcheck != nil && !oldSnap.Healthcheck.Disabled &&
 			(newSnap.Healthcheck == nil || newSnap.Healthcheck.Disabled)
 		sev := SeverityMedium
@@ -220,17 +311,17 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	}
 
 	// Rule 10: WORKDIR_CHANGED (ComposeCollide NEVER prints raw CommandArgs values)
-	if oldSnap.WorkingDir != newSnap.WorkingDir && !spec.HasExplicitWorkdir && commandHasRelativePath(spec.CommandArgs) {
+	if normWorkdir(oldSnap.WorkingDir) != normWorkdir(newSnap.WorkingDir) && !spec.HasExplicitWorkdir && commandHasRelativePath(spec.CommandArgs) {
 		out = append(out, makeFinding("WORKDIR_CHANGED", SeverityMedium, spec.Name, oldSnap, newSnap,
 			"Image WORKDIR changed with relative command path",
-			[]string{fmt.Sprintf("WORKDIR changed: %q -> %q", dispEmpty(oldSnap.WorkingDir, "/"), dispEmpty(newSnap.WorkingDir, "/"))},
+			[]string{fmt.Sprintf("WORKDIR changed: %q -> %q", normWorkdir(oldSnap.WorkingDir), normWorkdir(newSnap.WorkingDir))},
 			"Compose command: uses a relative path without explicit working_dir:",
 			"Relative paths in `command:` will resolve from a different working directory.",
 			"Set `working_dir:` explicitly in Compose or use absolute paths in `command:`."))
 	}
 
 	// Rule 11: CMD_CHANGED
-	if !reflect.DeepEqual(oldSnap.Cmd, newSnap.Cmd) && !spec.HasExplicitCommand && !spec.HasExplicitEntrypoint {
+	if !stringSlicesEqual(oldSnap.Cmd, newSnap.Cmd) && !spec.HasExplicitCommand && !spec.HasExplicitEntrypoint {
 		sev := SeverityInfo
 		if len(newSnap.Entrypoint) == 0 {
 			sev = SeverityMedium
@@ -251,30 +342,24 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	}
 
 	// Rule 13: MAJOR_VERSION_BUMP / IMAGE_REPO_CHANGED
-	oldRepo := normalizeRepoIdentity(oldSnap)
-	newRepo := normalizeRepoIdentity(newSnap)
-	if oldRepo != newRepo {
+	if !sameRepo {
 		out = append(out, makeFinding("IMAGE_REPO_CHANGED", SeverityMedium, spec.Name, oldSnap, newSnap,
 			fmt.Sprintf("Image repository changed: %s -> %s", oldRepo, newRepo),
 			[]string{fmt.Sprintf("Repository changed from %s to %s", oldRepo, newRepo)},
 			"service switched upstream image repository",
 			"Cross-repository migrations (e.g. mysql -> mariadb, redis -> valkey) may have subtle config or on-disk differences.",
 			"Review upstream migration guide before starting against existing volumes."))
-	} else {
-		oldMaj, okO := parseStrictMajor(oldSnap.Tag)
-		newMaj, okN := parseStrictMajor(newSnap.Tag)
-		if okO && okN && newMaj > oldMaj {
-			sev := SeverityInfo
-			impact := fmt.Sprintf("Image major version increased (%d -> %d); review upstream changelog for app-level breaking changes.", oldMaj, newMaj)
-			if isStatefulDatabaseRepo(newRepo) {
-				sev = SeverityHigh
-				impact = fmt.Sprintf("Stateful database major upgrade (%d -> %d) typically requires logical dump/restore or offline upgrade tooling.", oldMaj, newMaj)
-			}
-			out = append(out, makeFinding("MAJOR_VERSION_BUMP", sev, spec.Name, oldSnap, newSnap,
-				fmt.Sprintf("Major version bump: %d -> %d", oldMaj, newMaj),
-				[]string{fmt.Sprintf("Image major version jumped: %d -> %d", oldMaj, newMaj)},
-				"", impact, "Back up persistent volumes and check upstream major-upgrade notes."))
+	} else if isMajorBump {
+		sev := SeverityInfo
+		impact := fmt.Sprintf("Image major version increased (%d -> %d); review upstream changelog for app-level breaking changes.", oldMaj, newMaj)
+		if isStatefulDatabaseRepo(newRepo) {
+			sev = SeverityHigh
+			impact = fmt.Sprintf("Stateful database major upgrade (%d -> %d) typically requires logical dump/restore or offline upgrade tooling.", oldMaj, newMaj)
 		}
+		out = append(out, makeFinding("MAJOR_VERSION_BUMP", sev, spec.Name, oldSnap, newSnap,
+			fmt.Sprintf("Major version bump: %d -> %d", oldMaj, newMaj),
+			[]string{fmt.Sprintf("Image major version jumped: %d -> %d", oldMaj, newMaj)},
+			"", impact, "Back up persistent volumes and check upstream major-upgrade notes."))
 	}
 
 	// Rule 14: UNPINNED_TAG
@@ -297,6 +382,40 @@ func isNumericUID(u string) bool {
 	uidPart, _, _ := strings.Cut(s, ":")
 	_, err := strconv.Atoi(uidPart)
 	return err == nil
+}
+
+func normUser(u string) string {
+	s := strings.TrimSpace(u)
+	switch s {
+	case "", "root", "0", "0:0", "root:root":
+		return "0"
+	default:
+		return s
+	}
+}
+
+func normWorkdir(w string) string {
+	s := strings.TrimSpace(w)
+	if s == "" {
+		return "/"
+	}
+	return s
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func healthcheckEqual(a, b *HealthcheckSpec) bool {
+	aDisabled := a == nil || a.Disabled
+	bDisabled := b == nil || b.Disabled
+	if aDisabled && bDisabled {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 func isUnpinned(snap *ImageSnapshot) bool {

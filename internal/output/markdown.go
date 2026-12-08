@@ -25,26 +25,27 @@ func renderMarkdown(w io.Writer, report diff.Report) error {
 			if svc == "" {
 				svc = "(diff)"
 			}
-			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | %s |\n", svc, s.OldRef, s.NewRef, statusSummary(s.Findings))
+			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | %s |\n",
+				sanitizeMarkdownCode(svc), sanitizeMarkdownCode(s.OldRef), sanitizeMarkdownCode(s.NewRef), statusSummary(s.Findings))
 		}
 	}
 	b.WriteString("\n")
 	for _, s := range report.Services {
 		for _, f := range s.Findings {
-			target := fmt.Sprintf("`%s → %s`", f.OldRef, f.NewRef)
+			target := fmt.Sprintf("`%s → %s`", sanitizeMarkdownCode(f.OldRef), sanitizeMarkdownCode(f.NewRef))
 			if f.Service != "" {
-				target = fmt.Sprintf("**%s** (`%s → %s`)", f.Service, f.OldRef, f.NewRef)
+				target = fmt.Sprintf("**%s** (`%s → %s`)", sanitizeMarkdownText(f.Service), sanitizeMarkdownCode(f.OldRef), sanitizeMarkdownCode(f.NewRef))
 			}
-			fmt.Fprintf(&b, "### [%s] %s — [`%s`](%s)\n", f.Severity.String(), target, f.RuleID, f.DocsURL)
+			fmt.Fprintf(&b, "### [%s] %s — [`%s`](%s)\n", f.Severity.String(), target, sanitizeMarkdownCode(f.RuleID), sanitizeLine(f.DocsURL))
 			for _, ev := range f.Evidence {
-				fmt.Fprintf(&b, "- %s\n", ev)
+				fmt.Fprintf(&b, "- %s\n", sanitizeMarkdownText(ev))
 			}
 			if f.ComposeCollide != "" {
-				fmt.Fprintf(&b, "- **Collides with:** %s\n", f.ComposeCollide)
+				fmt.Fprintf(&b, "- **Collides with:** %s\n", sanitizeMarkdownText(f.ComposeCollide))
 			}
-			fmt.Fprintf(&b, "- **Impact:** %s\n", f.Impact)
+			fmt.Fprintf(&b, "- **Impact:** %s\n", sanitizeMarkdownText(f.Impact))
 			if f.Fix != "" {
-				fmt.Fprintf(&b, "- **Fix:** %s\n", f.Fix)
+				fmt.Fprintf(&b, "- **Fix:** %s\n", sanitizeMarkdownText(f.Fix))
 			}
 			b.WriteString("\n")
 		}

@@ -4,7 +4,7 @@
 
 ## When It Triggers
 
-Triggers in Compose mode when either `oldRef` or `newRef` omits an explicit tag/digest (e.g., `postgres`) or uses the mutable `:latest` tag without a `@sha256:...` digest pin.
+Triggers in both Compose (`dockflight check`) and standalone (`dockflight diff`) modes when either `oldRef` or `newRef` omits an explicit tag/digest (e.g., `postgres`) or uses the mutable `:latest` tag without a `@sha256:...` digest pin.
 
 Because `UNPINNED_TAG` has severity `INFO`, it **never** causes a non-zero exit code—even when `--strict` is enabled.
 
