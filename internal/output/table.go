@@ -27,9 +27,9 @@ func renderTable(w io.Writer, report diff.Report, color bool) error {
 			composePath = "compose.yaml"
 		}
 		fmt.Fprintf(&b, "\nScanning %s (%d targeted service(s), platform: %s)...\n\n",
-			composePath, len(report.Services), report.Platform)
+			sanitizeLine(composePath), len(report.Services), sanitizeLine(report.Platform))
 	} else {
-		fmt.Fprintf(&b, "\nDiffing OCI image contracts (platform: %s)...\n\n", report.Platform)
+		fmt.Fprintf(&b, "\nDiffing OCI image contracts (platform: %s)...\n\n", sanitizeLine(report.Platform))
 	}
 
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
@@ -43,7 +43,7 @@ func renderTable(w io.Writer, report diff.Report, color bool) error {
 				svc = "-"
 			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n",
-				svc, formatRefWithSrc(s.OldRef, s.OldSrc), formatRefWithSrc(s.NewRef, s.NewSrc), statusSummary(s.Findings))
+				sanitizeLine(svc), sanitizeLine(formatRefWithSrc(s.OldRef, s.OldSrc)), sanitizeLine(formatRefWithSrc(s.NewRef, s.NewSrc)), statusSummary(s.Findings))
 		}
 	}
 	_ = tw.Flush()

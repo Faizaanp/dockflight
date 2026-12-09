@@ -1,6 +1,9 @@
 package diff
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestComputeExitCode(t *testing.T) {
 	tests := []struct {
@@ -36,5 +39,65 @@ func TestDocsURLFor(t *testing.T) {
 	want := "https://github.com/faizaanp/dockflight/blob/main/docs/rules/DATA_PATH_OUTSIDE_MOUNT.md"
 	if got != want {
 		t.Fatalf("DocsURLFor() = %q, want %q", got, want)
+	}
+}
+
+func TestSeverityJSONRoundTrip(t *testing.T) {
+	cases := []struct {
+		sev  Severity
+		want string
+	}{
+		{SeverityInfo, `"INFO"`},
+		{SeverityMedium, `"MEDIUM"`},
+		{SeverityHigh, `"HIGH"`},
+		{SeverityCritical, `"CRITICAL"`},
+	}
+	for _, tc := range cases {
+		b, err := json.Marshal(tc.sev)
+		if err != nil {
+			t.Fatalf("Marshal(%v): %v", tc.sev, err)
+		}
+		if string(b) != tc.want {
+			t.Fatalf("Marshal(%v) = %s, want %s", tc.sev, string(b), tc.want)
+		}
+		var decoded Severity
+		if err := json.Unmarshal(b, &decoded); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", string(b), err)
+		}
+		if decoded != tc.sev {
+			t.Fatalf("Unmarshal(%s) = %v, want %v", string(b), decoded, tc.sev)
+		}
+	}
+	// Legacy integer compatibility
+	var legacy Severity
+	if err := json.Unmarshal([]byte("2"), &legacy); err != nil || legacy != SeverityHigh {
+		t.Fatalf("legacy int unmarshal failed: val=%v err=%v", legacy, err)
+	}
+	// Invalid values rejected
+	for _, bad := range []string{`"UNKNOWN"`, `99`, `-1`, `{}`} {
+		var s Severity
+		if err := json.Unmarshal([]byte(bad), &s); err == nil {
+			t.Fatalf("expected error unmarshaling %s, got %v", bad, s)
+		}
+	}
+}
+
+func TestNginxPackagingReleaseEnvIgnored(t *testing.T) {
+	oldS := baseSnap("nginx:1.25", "library/nginx", "1.25")
+	oldS.Env["PKG_RELEASE"] = "1~bookworm"
+	oldS.Env["NJS_RELEASE"] = "3~bookworm"
+	oldS.Env["GPG_KEY"] = "oldkey"
+	newS := baseSnap("nginx:1.27", "library/nginx", "1.27")
+	newS.Env["PKG_RELEASE"] = "1~trixie"
+	newS.Env["NJS_RELEASE"] = "1~trixie"
+	newS.Env["DYNPKG_RELEASE"] = "1~trixie"
+	newS.Env["GPG_KEY"] = "newkey"
+
+	spec := &ServiceSpec{Name: "web", Image: "nginx:1.27"}
+	if findings := Evaluate(oldS, newS, spec); len(findings) != 0 {
+		t.Fatalf("expected zero findings for nginx packaging env churn, got %+v", findings)
+	}
+	if findings := Evaluate(oldS, newS, nil); len(findings) != 0 {
+		t.Fatalf("expected zero standalone findings for nginx packaging env churn, got %+v", findings)
 	}
 }

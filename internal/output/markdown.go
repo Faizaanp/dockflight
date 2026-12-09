@@ -12,9 +12,9 @@ func renderMarkdown(w io.Writer, report diff.Report) error {
 	var b strings.Builder
 	b.WriteString("## `dockflight` Image Contract Report\n\n")
 	if report.ComposePath != "" {
-		fmt.Fprintf(&b, "Compose: `%s` · Platform: `%s`\n\n", report.ComposePath, report.Platform)
+		fmt.Fprintf(&b, "Compose: `%s` · Platform: `%s`\n\n", sanitizeMarkdownCode(report.ComposePath), sanitizeMarkdownCode(report.Platform))
 	} else {
-		fmt.Fprintf(&b, "Platform: `%s`\n\n", report.Platform)
+		fmt.Fprintf(&b, "Platform: `%s`\n\n", sanitizeMarkdownCode(report.Platform))
 	}
 	b.WriteString("| Service | Current | Target | Status |\n|---|---|---|---|\n")
 	if len(report.Services) == 0 {

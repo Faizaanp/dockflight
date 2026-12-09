@@ -155,7 +155,9 @@ func (c *Client) fetchOnce(ctx context.Context, rawRef string) (*diff.ImageSnaps
 			})
 			if m.Platform.OS == c.platform.OS && m.Platform.Architecture == c.platform.Arch &&
 				(c.platform.Variant == "" || m.Platform.Variant == "" || m.Platform.Variant == c.platform.Variant) {
-				matched = m
+				if matched == nil || (c.platform.Variant != "" && m.Platform.Variant == c.platform.Variant) {
+					matched = m
+				}
 			}
 		}
 		if matched == nil {

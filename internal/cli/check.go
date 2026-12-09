@@ -144,6 +144,9 @@ func evaluatePairsConcurrently(ctx context.Context, client *oci.Client, scanner 
 	if concurrency < 1 {
 		concurrency = 1
 	}
+	evalCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	results := make([]diff.ServiceReport, len(pairs))
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
@@ -154,22 +157,32 @@ func evaluatePairsConcurrently(ctx context.Context, client *oci.Client, scanner 
 		wg.Add(1)
 		go func(idx int, pair compose.TargetPair) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			oldSnap, err := client.FetchSnapshot(ctx, pair.OldRef)
-			if err != nil {
-				errOnce.Do(func() { firstErr = fmt.Errorf("service %s: %w", pair.Service, err) })
+			select {
+			case sem <- struct{}{}:
+			case <-evalCtx.Done():
 				return
 			}
-			newSnap, err := client.FetchSnapshot(ctx, pair.NewRef)
+			defer func() { <-sem }()
+
+			oldSnap, err := client.FetchSnapshot(evalCtx, pair.OldRef)
 			if err != nil {
-				errOnce.Do(func() { firstErr = fmt.Errorf("service %s: %w", pair.Service, err) })
+				errOnce.Do(func() {
+					firstErr = fmt.Errorf("service %s: %w", pair.Service, err)
+					cancel()
+				})
+				return
+			}
+			newSnap, err := client.FetchSnapshot(evalCtx, pair.NewRef)
+			if err != nil {
+				errOnce.Do(func() {
+					firstErr = fmt.Errorf("service %s: %w", pair.Service, err)
+					cancel()
+				})
 				return
 			}
 			findings := diff.Evaluate(oldSnap, newSnap, pair.Spec)
 			if scanner != nil && newSnap.PlatformSupported {
-				if adv := scanner.Scan(ctx, oldSnap, newSnap, pair.Spec); len(adv) > 0 {
+				if adv := scanner.Scan(evalCtx, oldSnap, newSnap, pair.Spec); len(adv) > 0 {
 					findings = append(findings, adv...)
 					sort.SliceStable(findings, func(i, j int) bool {
 						if findings[i].Severity != findings[j].Severity {

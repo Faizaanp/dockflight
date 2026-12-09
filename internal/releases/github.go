@@ -81,7 +81,7 @@ func (s *Scanner) Scan(ctx context.Context, oldSnap, newSnap *diff.ImageSnapshot
 		return nil
 	}
 
-	reqURL := fmt.Sprintf("%s/repos/%s/releases?per_page=30", s.baseURL, ownerRepo)
+	reqURL := fmt.Sprintf("%s/repos/%s/releases?per_page=100", s.baseURL, ownerRepo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil

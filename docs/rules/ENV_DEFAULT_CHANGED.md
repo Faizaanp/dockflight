@@ -7,7 +7,7 @@
 
 ## When It Triggers
 
-Triggers when a non-ignored image `ENV` key changes value between `oldRef` and `newRef` and is not already overridden in your service's `environment:` or `env_file:` in `compose.yaml`. Build metadata noise (`PATH`, `*_VERSION`, `*_SHA256`, `*_SHA512`, `*_DOWNLOAD_URL`, `LANG`, `TZ`, `LC_*`, `BUILD_*`) is filtered out automatically.
+Triggers when a non-ignored image `ENV` key changes value between `oldRef` and `newRef` and is not already overridden in your service's `environment:` or `env_file:` in `compose.yaml`. Build and packaging metadata noise (`PATH`, `*_VERSION`, `*_SHA256`, `*_SHA512`, `*_DOWNLOAD_URL`, `PKG_RELEASE`, `NJS_RELEASE`, `DYNPKG_RELEASE`, `GPG_KEY`, `GPG_KEYS`, `PG_MAJOR`, `DEBIAN_FRONTEND`, `LANG`, `TZ`, `LC_*`, `BUILD_*`) is filtered out automatically.
 
 ## Real-World Example
 

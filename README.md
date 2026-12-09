@@ -1,90 +1,57 @@
 # dockflight
 
-**Compose-aware OCI image-contract diff, run before you update.**
+**Pre-flight OCI image-contract checks for Docker Compose.**
 
-`dockflight` catches image-contract changes that collide with your Compose setup before you pull: data paths (`PGDATA`), container UIDs, dropped platforms, `ENTRYPOINT`/`CMD` shifts, exposed ports, `ENV` defaults, `WORKDIR`, and `HEALTHCHECK` removals — without pulling image layers or running a Docker daemon.
+Before you run `docker compose pull`, `dockflight` inspects the incoming image's OCI metadata (~5 KB of JSON — **no layer pulls, no Docker daemon**) and cross-references it against your `compose.yaml` to catch breaking changes: shifted data paths (like Postgres 18's `PGDATA` change), container UID changes, dropped CPU architectures, `ENTRYPOINT`/`CMD` shifts, removed `EXPOSE`d ports, `ENV` default changes, `WORKDIR` changes, and `HEALTHCHECK` removals.
 
 ![dockflight catching Postgres 18 PGDATA mount break](docs/assets/demo.gif)
 
-> **Scope notice:**
-> **Checked:** OCI image contract (`platform`, `env`, `user`, `entrypoint`/`cmd`, `ports`, `volumes`, `workdir`, `healthcheck`, `stopsignal`).
-> **Not checked:** application config syntax, database on-disk format migrations, or scripts inside image layers. Read upstream release notes.
+> **What `dockflight` checks — and what it doesn't:**  
+> **Checked:** OCI image contract (`platform`, `env`, `user`, `entrypoint`/`cmd`, `ports`, `volumes`, `workdir`, `healthcheck`, `stopsignal`) plus optional advisory GitHub release-notes checks.  
+> **Not checked:** application config syntax, database on-disk format migrations, or scripts inside image layers. Always read upstream release notes before major upgrades.
 
 ---
 
-## Why `dockflight`? (Honest Positioning)
+## Install
 
-Most update tools tell you *that* a newer tag exists, pull it blindly, or show raw image diffs without reading your `compose.yaml`. `dockflight` cross-references the new image's OCI contract against your actual Compose mounts, env keys, ports, `command:`, `user:`, and `depends_on` healthchecks.
-
-| Tool / Category | What it does | What it misses compared to `dockflight` |
-|---|---|---|
-| **Update notifiers** (`DIUN`, `What's Up Docker`, `dockcheck`) | Alert you when a newer image tag or digest is pushed | Do not inspect what changed inside the image contract or whether it collides with your Compose file |
-| **Auto-updaters** (`Watchtower` forks, `Freshdock`) | Pull and recreate containers automatically, or roll back after a failed healthcheck | Act *after* pulling — too late if an entrypoint or migration already touched persistent data |
-| **GitOps bots** (`Renovate`, `Dependabot`) | Open image-bump PRs and link generic upstream release notes | Blind to your local mounts, port mappings, `user:`, `command:`, and env overrides |
-| **Raw image differs** (`diffoci`, `crane config \| diff`) | Diff two OCI images or configs | Know nothing about your `compose.yaml`, so benign `ENV` churn and breaking mount shifts look identical |
-| **Static validators** (`docker compose config`) | Validate Compose YAML syntax and interpolation | Inspect only your current Compose file, not the incoming OCI image manifest or config |
-| **`dockflight`** | Diffs OCI image metadata contracts against your Compose setup (plus advisory GitHub release-notes checks) | **Not checked:** app config syntax, on-disk database format migrations, or scripts inside image layers |
-
----
-
-## GitHub Action (Renovate / Dependabot PRs)
-
-Drop this 8-line workflow into `.github/workflows/dockflight.yml` to check every Compose image-bump PR and post/update a single sticky PR comment:
-
-```yaml
-on: [pull_request]
-permissions: { contents: read, pull-requests: write }
-jobs:
-  dockflight:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: faizaanp/dockflight@v0.2.0
-```
-
-- Automatically fetches the PR base commit for shallow clones (`actions/checkout@v4` default) and skips cleanly when no base SHA exists (e.g., `workflow_dispatch` or new-branch pushes).
-- Evaluates collisions against the **new** Compose file, so PRs that update mounts or env vars alongside an image bump clear `CRITICAL` mount/env collisions (stateful database major upgrades still flag `MAJOR_VERSION_BUMP` `HIGH` as a dump/restore reminder).
-- Optional inputs: `file` (default auto-discover), `platform` (default `linux/amd64`), `strict` (default `false`), `comment-on-pr` (default `true`; degrades gracefully on read-only fork/Dependabot tokens), `no-releases` (default `false`), `github-token` (default `${{ github.token }}`).
-
----
-
-## Install & Build
-
-Requires Go 1.26.11+.
+Requires Go (`go install` automatically uses the toolchain declared in `go.mod`).
 
 ```bash
-# Install directly
 go install github.com/faizaanp/dockflight/cmd/dockflight@latest
-
-# Or build from source
-git clone https://github.com/faizaanp/dockflight.git
-cd dockflight
-go build -o dockflight ./cmd/dockflight
 ```
 
-On Windows PowerShell:
+Or build from source:
 
-```powershell
-go build -o dockflight.exe ./cmd/dockflight
+```bash
+git clone https://github.com/faizaanp/dockflight.git
+cd dockflight
+go build -o dockflight ./cmd/dockflight        # Linux / macOS
+# go build -o dockflight.exe ./cmd/dockflight  # Windows PowerShell
 ```
 
 ---
 
 ## Quick Start
 
-### 1. Check a Compose update with `--target`
+### 1. Check a planned image update against your Compose file
+
+Run inside any directory containing `compose.yaml` or `docker-compose.yml`:
 
 ```bash
-# Auto-discovers compose.yaml / docker-compose.yml in the current directory:
+# Check upgrading the "db" service to postgres:18
 dockflight check --target db=postgres:18
-# Or pass an explicit Compose file (e.g. from this repo root):
-dockflight check -f testdata/compose/pg-upgrade.yml --target db=:18
+
+# Shorthand when only the tag changes
+dockflight check --target db=:18
+
+# Check multiple services at once
+dockflight check --target db=:18 --target cache=:8-alpine
 ```
 
-Example output (catching the Postgres 17 → 18 `PGDATA` mount collision in `testdata/compose/pg-upgrade.yml`):
+Example output catching the Postgres 17 → 18 `PGDATA` mount collision:
 
 ```text
-Scanning pg-upgrade.yml (1 targeted service(s), platform: linux/amd64)...
+Scanning compose.yaml (1 targeted service(s), platform: linux/amd64)...
 
   SERVICE  CURRENT               TARGET                STATUS
   db       postgres:17 (remote)  postgres:18 (remote)  ✗ 1 CRITICAL, 1 HIGH
@@ -93,7 +60,7 @@ Scanning pg-upgrade.yml (1 targeted service(s), platform: linux/amd64)...
 ✗ [CRITICAL] db (postgres:17 -> postgres:18) — DATA_PATH_OUTSIDE_MOUNT
   • Env default PGDATA changed: /var/lib/postgresql/data -> /var/lib/postgresql/18/docker
   • Declared VOLUME changed: /var/lib/postgresql/data -> /var/lib/postgresql
-  • Collides with pg-upgrade.yml mounts `/var/lib/postgresql/data`
+  • Collides with compose.yaml mounts `/var/lib/postgresql/data`
   → Impact: Postgres 18+ entrypoint refuses to start when an old /var/lib/postgresql/data mount is present.
   → Fix: Back up first (`pg_dumpall`), then mount `/var/lib/postgresql` (or pin `PGDATA=/var/lib/postgresql/data` during transition).
   → Docs: https://github.com/faizaanp/dockflight/blob/main/docs/rules/DATA_PATH_OUTSIDE_MOUNT.md
@@ -109,23 +76,80 @@ Not checked: application config syntax, database on-disk format migrations, or s
 Exit code: 2
 ```
 
-### 2. Compare two Compose files (`--base-file`) or a Git ref (`--git-base`)
+### 2. Diff a branch or Compose file change (`--git-base` / `--base-file`)
 
-Evaluates rules against the **new** Compose configuration so PRs that already update mounts/env alongside an image bump clear `CRITICAL` collisions (stateful database major upgrades still report `MAJOR_VERSION_BUMP` `HIGH`):
+Great for reviewing Renovate/Dependabot PRs or local branch edits. Rules evaluate against your **new** Compose configuration, so updating a mount or env override in the same change clears the collision:
 
 ```bash
-# Compare against an older Compose file
-dockflight check --base-file compose.old.yaml -f compose.yaml
-
-# Compare against a Git ref (e.g., origin/main)
+# Compare current Compose file against origin/main
 dockflight check --git-base origin/main
+
+# Compare against an older Compose file on disk
+dockflight check --base-file compose.old.yaml -f compose.yaml
 ```
 
-### 3. Standalone OCI diff (no Compose file required)
+### 3. Diff any two images without a Compose file
 
 ```bash
-dockflight diff alpine:3.19 alpine:3.20
+dockflight diff postgres:17 postgres:18
+dockflight diff --platform linux/arm64 traefik:v2.11 traefik:v3.2
 ```
+
+### 4. Machine-readable output (`json` / `markdown`)
+
+```bash
+# Pipe structured findings to jq
+dockflight check --git-base origin/main --format json | jq '.services[].findings[] | select(.severity == "CRITICAL")'
+
+# Generate a Markdown report for PR comments or tickets
+dockflight check --git-base origin/main --format markdown
+```
+
+---
+
+## GitHub Action (Renovate / Dependabot PRs)
+
+Add `.github/workflows/dockflight.yml` to automatically check Compose image-bump PRs and maintain a single sticky PR comment:
+
+```yaml
+on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  dockflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: faizaanp/dockflight@v0.2.0
+```
+
+- Handles shallow clones (`actions/checkout@v4` default) automatically by fetching the PR base SHA.
+- Evaluates against the **new** Compose file, so PRs that fix mounts/env overrides alongside the image bump clear `CRITICAL` collisions.
+- Degrades gracefully on read-only fork or Dependabot tokens if `pull-requests: write` is unavailable.
+- **Inputs:** `file` (auto-discovered by default), `platform` (`linux/amd64`), `strict` (`false`), `comment-on-pr` (`true`), `no-releases` (`false`), `github-token` (`${{ github.token }}`).
+
+---
+
+## How It Works
+
+- **No layer pulls & no Docker daemon:** Talks directly to OCI registries (Docker Hub, GHCR, Quay, private registries via your existing `docker login` credentials) and downloads only the manifest and config JSON (~5 KB per image).
+- **Rate-limit friendly:** Uses `HEAD` manifest lookups first (which do not consume Docker Hub pull quota) and caches immutable digest-to-config mappings locally. Tag-to-digest mappings are never cached across runs.
+- **Secret-safe by design:** Reads `.env` and `env_file:` only for Compose interpolation and variable *names*. Environment values are discarded immediately and never stored in memory, printed in reports, or sent to external APIs.
+- **Cross-platform:** Runs on Linux, macOS, and Windows while always targeting `linux/<arch>` container images by default (override with `--platform`).
+
+---
+
+## How `dockflight` Compares
+
+| Tool / Category | What it does | How `dockflight` complements it |
+|---|---|---|
+| **Update notifiers** (`DIUN`, `What's Up Docker`, `dockcheck`) | Alert you when a newer tag or digest is pushed | `dockflight` checks whether that new image's contract collides with your Compose mounts, env, ports, and commands |
+| **Auto-updaters** (`Watchtower` forks, `Freshdock`) | Pull and recreate containers automatically | `dockflight` runs *before* pulling, before an entrypoint or migration can touch persistent volumes |
+| **GitOps bots** (`Renovate`, `Dependabot`) | Open image-bump PRs with upstream links | `dockflight` runs in CI on those PRs and flags collisions specific to your `compose.yaml` |
+| **Raw image differs** (`diffoci`, `crane config \| diff`) | Show raw differences between two OCI configs | `dockflight` filters build-metadata churn and scores changes against your actual Compose config |
+| **Static validators** (`docker compose config`) | Validate Compose YAML syntax and interpolation | `dockflight` inspects the incoming remote image manifest and config |
 
 ---
 
@@ -135,8 +159,8 @@ dockflight diff alpine:3.19 alpine:3.20
 
 | Command | Purpose |
 |---|---|
-| `dockflight diff <imageA> <imageB>` | Raw OCI image-contract diff between two image references (`ServiceSpec` omitted). |
-| `dockflight check` | Compose-aware check. Requires `--target`, `--base-file`, or `--git-base` (`dockflight.lock` / daemon support planned for v0.3). |
+| `dockflight check` | Compose-aware contract check. Requires `--target`, `--base-file`, or `--git-base`. |
+| `dockflight diff <imageA> <imageB>` | Standalone OCI image-contract diff between any two image references. |
 
 ### Flags
 
@@ -189,6 +213,18 @@ All 16 rules are documented under [`docs/rules/`](docs/rules/):
 | 14 | [`IMAGE_REPO_CHANGED`](docs/rules/IMAGE_REPO_CHANGED.md) | `MEDIUM` | Normalized image repository changed (e.g., `mysql` → `mariadb`) |
 | 15 | [`UNPINNED_TAG`](docs/rules/UNPINNED_TAG.md) | `INFO` | Current or target ref uses `:latest` or omits a tag/digest (never fails, even with `--strict`) |
 | 16 | [`RELEASE_NOTES_ADVISORY`](docs/rules/RELEASE_NOTES_ADVISORY.md) | `MEDIUM` / `INFO` *(advisory-only)* | Upstream GitHub release notes mention breaking keywords and/or your configured env keys or mounts (`GITHUB_TOKEN`-aware; gracefully skips if unavailable; disable with `--no-releases`) |
+
+---
+
+## Contributing & Feedback
+
+Found a false positive on a popular image, or an image-contract break `dockflight` should catch? Open an issue with the image tags (`old -> new`) and a sanitized snippet of your `compose.yaml`.
+
+To run the offline test suite locally:
+
+```bash
+go test ./...
+```
 
 ---
 

@@ -58,6 +58,9 @@ func TestAllFormattersIncludeMandatoryFooterAndFindings(t *testing.T) {
 				t.Fatalf("format %q missing mandatory honesty footer:\n%s", fmtName, out)
 			}
 			if fmtName == "json" {
+				if !strings.Contains(out, `"severity": "CRITICAL"`) {
+					t.Fatalf("expected string severity in JSON output, got:\n%s", out)
+				}
 				var parsed diff.Report
 				if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
 					t.Fatalf("invalid JSON output: %v\n%s", err, out)
@@ -236,10 +239,10 @@ func TestTableColorRendering(t *testing.T) {
 func TestUntrustedMetadataSanitization(t *testing.T) {
 	rep := diff.Report{
 		Mode:        "check",
-		ComposePath: "compose.yaml",
+		ComposePath: "compose.yaml\n<script>bad</script>",
 		Platform:    "linux/amd64",
 		Services: []diff.ServiceReport{{
-			Service: "web",
+			Service: "web\x1b[31m",
 			OldRef:  "app:1",
 			NewRef:  "app:2",
 			Findings: []diff.Finding{{

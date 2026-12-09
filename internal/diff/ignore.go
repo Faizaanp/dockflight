@@ -5,8 +5,12 @@ import "strings"
 var exactIgnoredEnv = map[string]bool{
 	"PATH":            true,
 	"GPG_KEYS":        true,
+	"GPG_KEY":         true,
 	"GOSU_VERSION":    true,
 	"PG_MAJOR":        true,
+	"PKG_RELEASE":     true,
+	"NJS_RELEASE":     true,
+	"DYNPKG_RELEASE":  true,
 	"DEBIAN_FRONTEND": true,
 	"LANG":            true,
 	"TZ":              true,

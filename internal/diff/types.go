@@ -1,5 +1,11 @@
 package diff
 
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
 const DocsBaseURL = "https://github.com/faizaanp/dockflight/blob/main/docs/rules/"
 
 func DocsURLFor(ruleID string) string {
@@ -27,6 +33,40 @@ func (s Severity) String() string {
 	default:
 		return "INFO"
 	}
+}
+
+// MarshalJSON encodes Severity as its canonical uppercase string ("INFO", "MEDIUM", "HIGH", "CRITICAL").
+func (s Severity) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.String())
+}
+
+// UnmarshalJSON decodes Severity from either its string name or legacy integer value (0-3).
+func (s *Severity) UnmarshalJSON(data []byte) error {
+	var str string
+	if err := json.Unmarshal(data, &str); err == nil {
+		switch strings.ToUpper(strings.TrimSpace(str)) {
+		case "INFO":
+			*s = SeverityInfo
+		case "MEDIUM":
+			*s = SeverityMedium
+		case "HIGH":
+			*s = SeverityHigh
+		case "CRITICAL":
+			*s = SeverityCritical
+		default:
+			return fmt.Errorf("unknown severity %q", str)
+		}
+		return nil
+	}
+	var num int
+	if err := json.Unmarshal(data, &num); err == nil {
+		if num < int(SeverityInfo) || num > int(SeverityCritical) {
+			return fmt.Errorf("severity out of range: %d", num)
+		}
+		*s = Severity(num)
+		return nil
+	}
+	return fmt.Errorf("invalid severity JSON: %s", string(data))
 }
 
 // PlatformSpec represents a normalized OCI target platform (e.g., linux/amd64, linux/arm64/v8).
