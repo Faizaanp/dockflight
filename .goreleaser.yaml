@@ -1,0 +1,96 @@
+version: 2
+
+project_name: dockflight
+
+builds:
+  - id: dockflight
+    main: ./cmd/dockflight
+    binary: dockflight
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version=v{{.Version}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+
+checksum:
+  name_template: "checksums.txt"
+
+brews:
+  - repository:
+      owner: faizaanp
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    skip_upload: "{{ if not .Env.HOMEBREW_TAP_GITHUB_TOKEN }}true{{ else }}auto{{ end }}"
+    homepage: https://github.com/faizaanp/dockflight
+    description: Compose-aware OCI image-contract diff, run before you update
+    license: MIT
+    test: |
+      system "#{bin}/dockflight", "--version"
+
+scoops:
+  - repository:
+      owner: faizaanp
+      name: scoop-bucket
+      token: "{{ .Env.SCOOP_BUCKET_TOKEN }}"
+    skip_upload: "{{ if not .Env.SCOOP_BUCKET_TOKEN }}true{{ else }}auto{{ end }}"
+    homepage: https://github.com/faizaanp/dockflight
+    description: Compose-aware OCI image-contract diff, run before you update
+    license: MIT
+
+dockers:
+  - image_templates:
+      - "ghcr.io/faizaanp/dockflight:{{ .Tag }}-amd64"
+    use: buildx
+    goos: linux
+    goarch: amd64
+    dockerfile: Dockerfile
+    build_flag_templates:
+      - "--pull"
+      - "--platform=linux/amd64"
+      - "--label=org.opencontainers.image.created={{.Date}}"
+      - "--label=org.opencontainers.image.title={{.ProjectName}}"
+      - "--label=org.opencontainers.image.revision={{.FullCommit}}"
+      - "--label=org.opencontainers.image.version={{.Version}}"
+      - "--label=org.opencontainers.image.source=https://github.com/faizaanp/dockflight"
+      - "--label=org.opencontainers.image.licenses=MIT"
+  - image_templates:
+      - "ghcr.io/faizaanp/dockflight:{{ .Tag }}-arm64"
+    use: buildx
+    goos: linux
+    goarch: arm64
+    dockerfile: Dockerfile
+    build_flag_templates:
+      - "--pull"
+      - "--platform=linux/arm64"
+      - "--label=org.opencontainers.image.created={{.Date}}"
+      - "--label=org.opencontainers.image.title={{.ProjectName}}"
+      - "--label=org.opencontainers.image.revision={{.FullCommit}}"
+      - "--label=org.opencontainers.image.version={{.Version}}"
+      - "--label=org.opencontainers.image.source=https://github.com/faizaanp/dockflight"
+      - "--label=org.opencontainers.image.licenses=MIT"
+
+docker_manifests:
+  - name_template: "ghcr.io/faizaanp/dockflight:{{ .Tag }}"
+    image_templates:
+      - "ghcr.io/faizaanp/dockflight:{{ .Tag }}-amd64"
+      - "ghcr.io/faizaanp/dockflight:{{ .Tag }}-arm64"
+  - name_template: "ghcr.io/faizaanp/dockflight:latest"
+    skip_push: auto
+    image_templates:
+      - "ghcr.io/faizaanp/dockflight:{{ .Tag }}-amd64"
+      - "ghcr.io/faizaanp/dockflight:{{ .Tag }}-arm64"

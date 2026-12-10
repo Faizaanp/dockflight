@@ -354,9 +354,14 @@ func TestAcceptanceCompiledBinarySmoke(t *testing.T) {
 		t.Fatalf("go build failed: %v\n%s", err, string(buildOut))
 	}
 
-	// 1. Bare `dockflight check` -> exit 3 with exact locked hint
+	// 1. Bare `dockflight check` in a Compose directory without dockflight.lock -> exit 3 with v0.3 guidance
+	bareDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bareDir, "compose.yaml"), []byte("services:\n  web:\n    image: nginx:1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	var bareOut, bareErr bytes.Buffer
 	bareCmd := exec.Command(binPath, "check")
+	bareCmd.Dir = bareDir
 	bareCmd.Stdout = &bareOut
 	bareCmd.Stderr = &bareErr
 	err := bareCmd.Run()
@@ -364,9 +369,9 @@ func TestAcceptanceCompiledBinarySmoke(t *testing.T) {
 	if !ok || exitErr.ExitCode() != 3 {
 		t.Fatalf("expected bare `dockflight check` exit 3, got err=%v stdout=%q stderr=%q", err, bareOut.String(), bareErr.String())
 	}
-	wantHint := "specify --target, --base-file, or --git-base (lockfile/daemon support in v0.3)"
+	wantHint := "no dockflight.lock found; run 'dockflight lock', pass --daemon, or specify --target, --base-file, --git-base, or --latest"
 	if !strings.Contains(bareErr.String(), wantHint) {
-		t.Fatalf("expected exact locked hint %q on stderr, got %q", wantHint, bareErr.String())
+		t.Fatalf("expected exact v0.3 hint %q on stderr, got %q", wantHint, bareErr.String())
 	}
 
 	// 2. Compiled binary `dockflight diff` against httptest registry -> exit 2 (PLATFORM_DROPPED) and exit 0 (same image) + mandatory footer

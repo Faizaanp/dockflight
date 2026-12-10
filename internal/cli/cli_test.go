@@ -2,7 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,7 +15,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/faizaanp/dockflight/internal/daemon"
 	"github.com/faizaanp/dockflight/internal/diff"
+	"github.com/faizaanp/dockflight/internal/lock"
+	"github.com/faizaanp/dockflight/internal/oci"
 	"github.com/faizaanp/dockflight/internal/releases"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -90,10 +96,10 @@ func TestCLICheckPostgresCatchSecretSafetyAndBareCheckExit3(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Bare `dockflight check` with no target/base -> exits 3 with exact hint
+	// 1. Bare `dockflight check` with no lockfile/target/base -> exits 3 with v0.3 guidance
 	var outBare, errBare bytes.Buffer
 	codeBare := Run([]string{"check", "-f", cFile}, &outBare, &errBare)
-	wantBare := "specify --target, --base-file, or --git-base (lockfile/daemon support in v0.3)"
+	wantBare := "no dockflight.lock found; run 'dockflight lock', pass --daemon, or specify --target, --base-file, --git-base, or --latest"
 	if codeBare != 3 || !strings.Contains(errBare.String(), wantBare) {
 		t.Fatalf("expected bare check exit 3 with %q, got code=%d stderr=%q", wantBare, codeBare, errBare.String())
 	}
@@ -439,5 +445,329 @@ func TestEarlyFormatValidationCommaFileAndVersion(t *testing.T) {
 	code = Run([]string{"diff", "--timeout", "-1s", rHost + "/a:1", rHost + "/a:2"}, &out, &errBuf)
 	if code != 3 || !strings.Contains(errBuf.String(), "invalid --timeout") {
 		t.Fatalf("expected exit 3 invalid --timeout, got code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+type mockDaemonInspector struct {
+	fn func(ctx context.Context, rawRef string, target diff.PlatformSpec) (*diff.ImageSnapshot, error)
+}
+
+func (m *mockDaemonInspector) InspectLocalImage(ctx context.Context, rawRef string, target diff.PlatformSpec) (*diff.ImageSnapshot, error) {
+	return m.fn(ctx, rawRef, target)
+}
+
+func TestCLIM3FlagValidationAndComposeBeforeLockfileOrdering(t *testing.T) {
+	dir := t.TempDir()
+	cFile := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(cFile, []byte("services:\n  web:\n    image: nginx:1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockFile := filepath.Join(dir, "custom.lock")
+
+	// 1. Compose-before-lockfile ordering: missing Compose file must report Compose error, not missing lockfile
+	missingCompose := filepath.Join(dir, "missing-compose.yaml")
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"check", "-f", missingCompose}, &out, &errBuf)
+	if code != 3 || strings.Contains(errBuf.String(), "no dockflight.lock found") {
+		t.Fatalf("expected Compose error (not missing lockfile) for missing -f, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// 2. Mutual exclusivity for --latest, --lockfile, --daemon
+	cases := []struct {
+		args    []string
+		wantSub string
+	}{
+		{[]string{"check", "-f", cFile, "--latest", "--target", "web=nginx:1.26"}, "mutually exclusive"},
+		{[]string{"check", "-f", cFile, "--latest", "--base-file", cFile}, "mutually exclusive"},
+		{[]string{"check", "-f", cFile, "--latest", "--git-base", "HEAD"}, "mutually exclusive"},
+		{[]string{"check", "-f", cFile, "--lockfile", lockFile, "--target", "web=nginx:1.26"}, "--lockfile cannot be combined"},
+		{[]string{"check", "-f", cFile, "--lockfile", lockFile, "--base-file", cFile}, "--lockfile cannot be combined"},
+		{[]string{"check", "-f", cFile, "--lockfile", lockFile, "--git-base", "HEAD"}, "--lockfile cannot be combined"},
+		{[]string{"check", "-f", cFile, "--lockfile", lockFile, "--latest"}, "--lockfile cannot be combined"},
+		{[]string{"check", "-f", cFile, "--lockfile", lockFile, "--daemon"}, "--lockfile cannot be combined"},
+		{[]string{"check", "-f", cFile, "--lockfile", ""}, "--lockfile cannot be empty"},
+		{[]string{"check", "-f", cFile, "--daemon", "--base-file", cFile}, "--daemon cannot be combined"},
+		{[]string{"check", "-f", cFile, "--daemon", "--git-base", "HEAD"}, "--daemon cannot be combined"},
+	}
+	for _, tc := range cases {
+		out.Reset()
+		errBuf.Reset()
+		c := Run(tc.args, &out, &errBuf)
+		if c != 3 || !strings.Contains(errBuf.String(), tc.wantSub) {
+			t.Fatalf("args %v expected exit 3 containing %q, got code=%d stderr=%q", tc.args, tc.wantSub, c, errBuf.String())
+		}
+	}
+
+	// 3. Explicit missing --lockfile reports file error rather than default guidance
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--lockfile", lockFile}, &out, &errBuf)
+	if code != 3 || strings.Contains(errBuf.String(), "no dockflight.lock found") {
+		t.Fatalf("expected explicit missing --lockfile error, got code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestCLILockAndBareCheckFlow(t *testing.T) {
+	srv := httptest.NewServer(registry.New())
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	appRef := pushImg(t, host, "org/app:latest", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{
+			ExposedPorts: map[string]struct{}{"80/tcp": {}},
+		},
+	})
+	armOnlyRef := pushImg(t, host, "org/armonly:1.0", v1.ConfigFile{
+		OS: "linux", Architecture: "arm64", Variant: "v8",
+	})
+
+	dir := t.TempDir()
+	cFile := filepath.Join(dir, "compose.yaml")
+	composeYAML := "services:\n" +
+		"  app:\n" +
+		"    image: " + appRef + "\n" +
+		"    ports:\n" +
+		"      - \"8080:80\"\n" +
+		"  builder:\n" +
+		"    build: .\n"
+	if err := os.WriteFile(cFile, []byte(composeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. `dockflight lock` writes dockflight.lock alongside compose.yaml, skipping build:-only service
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"lock", "-f", cFile, "--platform", "linux/amd64", "--no-cache"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("dockflight lock failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	lockPath := filepath.Join(dir, lock.DefaultFileName)
+	lf, err := lock.Read(lockPath)
+	if err != nil {
+		t.Fatalf("lock.Read(%s) failed: %v", lockPath, err)
+	}
+	if _, hasBuilder := lf.Services["builder"]; hasBuilder {
+		t.Fatalf("expected build:-only service to be skipped in lockfile: %+v", lf.Services)
+	}
+	if _, hasApp := lf.Services["app"]; !hasApp {
+		t.Fatalf("expected app service in lockfile: %+v", lf.Services)
+	}
+
+	// 2. Bare `dockflight check` with matching digest exits 0
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--platform", "linux/amd64", "--no-cache", "--no-releases"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected bare check exit 0 when digests match, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// 3. Push mutable :latest rebuild with changed EXPOSE -> bare `dockflight check` catches it (MEDIUM -> exit 1 with --strict)
+	pushImg(t, host, "org/app:latest", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{
+			ExposedPorts: map[string]struct{}{"8080/tcp": {}},
+		},
+	})
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--platform", "linux/amd64", "--no-cache", "--no-releases", "--strict"}, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "EXPOSED_PORT_CHANGED") {
+		t.Fatalf("expected bare check --strict exit 1 EXPOSED_PORT_CHANGED, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// 4. Newly added service in compose.yaml not in lockfile is skipped cleanly with note: on stderr
+	composeWithNew := composeYAML + "  sidecar:\n    image: " + appRef + "\n"
+	if err := os.WriteFile(cFile, []byte(composeWithNew), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--platform", "linux/amd64", "--no-cache", "--no-releases"}, &out, &errBuf)
+	if code != 0 || !strings.Contains(errBuf.String(), "note: service sidecar not in") {
+		t.Fatalf("expected note for unlocked service sidecar and exit 0, got code=%d err=%q", code, errBuf.String())
+	}
+
+	// 5. Platform mismatch between lockfile and --platform fails closed (exit 3)
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--platform", "linux/arm64", "--no-cache", "--no-releases"}, &out, &errBuf)
+	if code != 3 || !strings.Contains(errBuf.String(), "lockfile platform") {
+		t.Fatalf("expected exit 3 platform mismatch, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// 6. Lockfile service with empty image or index_digest fails closed (exit 3)
+	badLF := lf
+	badLF.Services["app"] = lock.LockedService{Image: appRef, IndexDigest: ""}
+	badLockPath := filepath.Join(dir, "bad.lock")
+	if err := lock.Write(badLockPath, badLF); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--lockfile", badLockPath, "--platform", "linux/amd64", "--no-cache", "--no-releases"}, &out, &errBuf)
+	if code != 3 || !strings.Contains(errBuf.String(), "empty image or index_digest") {
+		t.Fatalf("expected exit 3 empty digest error, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// 7. `dockflight lock` fails closed (exit 3) when target platform is unsupported
+	armCompose := filepath.Join(dir, "arm-compose.yaml")
+	if err := os.WriteFile(armCompose, []byte("services:\n  arm:\n    image: "+armOnlyRef+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"lock", "-f", armCompose, "--platform", "linux/amd64", "--no-cache"}, &out, &errBuf)
+	if code != 3 || !strings.Contains(errBuf.String(), "not supported by image") {
+		t.Fatalf("expected lock exit 3 on unsupported platform, got code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestCLILatestAndDaemonModes(t *testing.T) {
+	srv := httptest.NewServer(registry.New())
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	dbOld := pushImg(t, host, "library/postgres:17.1-alpine", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{Env: []string{"PGDATA=/var/lib/postgresql/data"}},
+	})
+	_ = pushImg(t, host, "library/postgres:18.1-alpine", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{Env: []string{"PGDATA=/var/lib/postgresql/18/docker"}},
+	})
+	_ = pushImg(t, host, "library/postgres:19.0-bookworm", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+	})
+	_ = pushImg(t, host, "library/postgres:19.0-alpine-rc1", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+	})
+	cacheLatest := pushImg(t, host, "library/redis:latest", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+	})
+
+	dir := t.TempDir()
+	cFile := filepath.Join(dir, "compose.yaml")
+	composeYAML := "services:\n" +
+		"  db:\n" +
+		"    image: " + dbOld + "\n" +
+		"    volumes:\n" +
+		"      - pgdata:/var/lib/postgresql/data\n" +
+		"  cache:\n" +
+		"    image: " + cacheLatest + "\n" +
+		"    ports:\n" +
+		"      - \"6379:6379\"\n" +
+		"volumes:\n" +
+		"  pgdata:\n"
+	if err := os.WriteFile(cFile, []byte(composeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --latest picks 18.1-alpine (never 19.0-bookworm or 19.0-alpine-rc1), skips :latest with note: on stderr
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"check", "-f", cFile, "--latest", "--platform", "linux/amd64", "--no-cache", "--no-releases", "--format", "json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected --latest exit 2 (DATA_PATH_OUTSIDE_MOUNT), got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "note: service cache") {
+		t.Fatalf("expected note: for skipped :latest service, got stderr=%q", errBuf.String())
+	}
+	var rep diff.Report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, out.String())
+	}
+	if len(rep.Services) != 1 || rep.Services[0].Service != "db" || !strings.HasSuffix(rep.Services[0].NewRef, ":18.1-alpine") {
+		t.Fatalf("unexpected --latest report services: %+v", rep.Services)
+	}
+
+	// 2. --daemon bare, --daemon --target, --daemon --latest, and fail-closed platform/error checks
+	origInspector := newDaemonInspector
+	t.Cleanup(func() { newDaemonInspector = origInspector })
+
+	var seenBin string
+	newDaemonInspector = func(bin string) daemon.Inspector {
+		seenBin = bin
+		return &mockDaemonInspector{
+			fn: func(_ context.Context, rawRef string, target diff.PlatformSpec) (*diff.ImageSnapshot, error) {
+				if strings.Contains(rawRef, "redis:latest") {
+					snap := oci.SnapshotFromConfigFile(rawRef, &v1.ConfigFile{
+						OS: "linux", Architecture: "amd64",
+						Config: v1.Config{ExposedPorts: map[string]struct{}{"6379/tcp": {}}},
+					}, target)
+					snap.Source = "daemon"
+					snap.ManifestDigest = "sha256:localredis"
+					snap.AvailablePlatforms = []diff.PlatformSpec{{OS: "linux", Arch: "amd64"}}
+					return snap, nil
+				}
+				snap := oci.SnapshotFromConfigFile(rawRef, &v1.ConfigFile{
+					OS: "linux", Architecture: "amd64",
+					Config: v1.Config{Env: []string{"PGDATA=/var/lib/postgresql/data"}},
+				}, target)
+				snap.Source = "daemon"
+				snap.ManifestDigest = "sha256:localpg"
+				snap.AvailablePlatforms = []diff.PlatformSpec{{OS: "linux", Arch: "amd64"}}
+				return snap, nil
+			},
+		}
+	}
+
+	// 2a. --daemon --latest skips cache (:latest) and diffs local db vs remote 18.1-alpine
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--daemon", "--daemon-bin", "podman", "--latest", "--platform", "linux/amd64", "--no-cache", "--no-releases", "--format", "json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected --daemon --latest exit 2, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if seenBin != "podman" {
+		t.Fatalf("expected --daemon-bin podman, got %q", seenBin)
+	}
+	var daemonRep diff.Report
+	if err := json.Unmarshal(out.Bytes(), &daemonRep); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if len(daemonRep.Services) != 1 || daemonRep.Services[0].OldSrc != "daemon" || !strings.HasSuffix(daemonRep.Services[0].NewRef, ":18.1-alpine") {
+		t.Fatalf("unexpected --daemon --latest report: %+v", daemonRep.Services)
+	}
+
+	// 2b. --daemon bare detects port drift on cache (:latest) between local daemon and registry
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--daemon", "--strict", "--platform", "linux/amd64", "--no-cache", "--no-releases"}, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "EXPOSED_PORT_CHANGED") {
+		t.Fatalf("expected bare --daemon --strict exit 1 EXPOSED_PORT_CHANGED, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// 2c. --daemon fails closed (exit 3) when !oldSnap.PlatformSupported
+	newDaemonInspector = func(_ string) daemon.Inspector {
+		return &mockDaemonInspector{
+			fn: func(_ context.Context, rawRef string, target diff.PlatformSpec) (*diff.ImageSnapshot, error) {
+				snap := oci.SnapshotFromConfigFile(rawRef, &v1.ConfigFile{
+					OS: "linux", Architecture: "arm64", Variant: "v8",
+				}, target)
+				snap.Source = "daemon"
+				snap.AvailablePlatforms = []diff.PlatformSpec{{OS: "linux", Arch: "arm64", Variant: "v8"}}
+				return snap, nil
+			},
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--daemon", "--target", "db=" + dbOld, "--platform", "linux/amd64", "--no-cache", "--no-releases"}, &out, &errBuf)
+	if code != 3 || !strings.Contains(errBuf.String(), "local daemon image platform") {
+		t.Fatalf("expected exit 3 on daemon platform mismatch, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// 2d. --daemon fails closed (exit 3) when daemon command errors
+	newDaemonInspector = func(_ string) daemon.Inspector {
+		return &mockDaemonInspector{
+			fn: func(_ context.Context, rawRef string, _ diff.PlatformSpec) (*diff.ImageSnapshot, error) {
+				return nil, fmt.Errorf("docker image inspect %q failed: %w", rawRef, errors.New("No such image"))
+			},
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"check", "-f", cFile, "--daemon", "--platform", "linux/amd64", "--no-cache", "--no-releases"}, &out, &errBuf)
+	if code != 3 || !strings.Contains(errBuf.String(), "No such image") {
+		t.Fatalf("expected exit 3 on daemon error, got code=%d stderr=%q", code, errBuf.String())
 	}
 }

@@ -28,7 +28,8 @@ type LoadOptions struct {
 
 var defaultComposeNames = []string{"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}
 
-func discoverFiles(wd string, explicit []string) ([]string, error) {
+// DiscoverFiles resolves explicit Compose file paths or discovers default Compose filenames in wd.
+func DiscoverFiles(wd string, explicit []string) ([]string, error) {
 	if len(explicit) > 0 {
 		out := make([]string, len(explicit))
 		for i, f := range explicit {
@@ -55,6 +56,10 @@ func discoverFiles(wd string, explicit []string) ([]string, error) {
 		}
 	}
 	return nil, fmt.Errorf("no Compose file found (checked %s); pass -f <file>", strings.Join(defaultComposeNames, ", "))
+}
+
+func discoverFiles(wd string, explicit []string) ([]string, error) {
+	return DiscoverFiles(wd, explicit)
 }
 
 func parseEnvKeysOnly(filePath string) (map[string]bool, error) {

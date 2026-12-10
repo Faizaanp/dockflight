@@ -11,7 +11,7 @@ import (
 )
 
 // Version is the semantic version reported by --version and HTTP User-Agent.
-var Version = "v0.2.0"
+var Version = "v0.3.0"
 
 type GlobalFlags struct {
 	Format      string
@@ -57,7 +57,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	root.PersistentFlags().IntVar(&gf.Concurrency, "concurrency", 4, "Max concurrent registry checks")
 	root.PersistentFlags().DurationVar(&gf.Timeout, "timeout", 60*time.Second, "Overall command timeout (0 disables)")
 
-	root.AddCommand(newDiffCmd(gf, stdout, stderr), newCheckCmd(gf, stdout, stderr))
+	root.AddCommand(newDiffCmd(gf, stdout, stderr), newCheckCmd(gf, stdout, stderr), newLockCmd(gf, stdout, stderr))
 	root.SetArgs(args)
 
 	if err := root.Execute(); err != nil {
