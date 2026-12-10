@@ -143,6 +143,15 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				}
 			}
 			if err != nil {
+				if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				}
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				if gf.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) {
+					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				}
 				return err
 			}
 
@@ -309,6 +318,10 @@ func discoverLatestPairs(ctx context.Context, client *oci.Client, specs map[stri
 			select {
 			case sem <- struct{}{}:
 			case <-discCtx.Done():
+				errOnce.Do(func() {
+					firstErr = fmt.Errorf("service %s: %w", name, discCtx.Err())
+					cancel()
+				})
 				return
 			}
 			defer func() { <-sem }()
@@ -328,6 +341,9 @@ func discoverLatestPairs(ctx context.Context, client *oci.Client, specs map[stri
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	var pairs []compose.TargetPair
@@ -368,6 +384,10 @@ func evaluatePairsConcurrently(ctx context.Context, client *oci.Client, inspecto
 			select {
 			case sem <- struct{}{}:
 			case <-evalCtx.Done():
+				errOnce.Do(func() {
+					firstErr = fmt.Errorf("service %s: %w", pair.Service, evalCtx.Err())
+					cancel()
+				})
 				return
 			}
 			defer func() { <-sem }()
@@ -433,6 +453,9 @@ func evaluatePairsConcurrently(ctx context.Context, client *oci.Client, inspecto
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return results, nil
 }

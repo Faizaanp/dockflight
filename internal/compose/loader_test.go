@@ -378,3 +378,78 @@ func TestLoadSpecsMissingDotEnvVolumeFallbackAndEnvKeyValidation(t *testing.T) {
 		t.Fatalf("expected duplicate --target deduplicated to 1 pair, got %+v", pairs)
 	}
 }
+
+func TestEnvFileDottedDashedKeysDefaultNonShadowAndRequiredVarHint(t *testing.T) {
+	dir := t.TempDir()
+	// Dotted and dashed keys in env_file must be preserved
+	if err := os.WriteFile(filepath.Join(dir, "app.env"), []byte("MY.DOT=1\nMY-DASH=2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	yml := `services:
+  app:
+    image: app:1
+    env_file:
+      - app.env
+    volumes:
+      - ${DATA_DIR:-./default-data}:/data
+`
+	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(yml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	specs, _, err := LoadSpecs(context.Background(), LoadOptions{WorkingDir: dir})
+	if err != nil {
+		t.Fatalf("LoadSpecs failed: %v", err)
+	}
+	if !specs["app"].ContainerEnvKeys["MY.DOT"] || !specs["app"].ContainerEnvKeys["MY-DASH"] {
+		t.Fatalf("expected MY.DOT and MY-DASH in ContainerEnvKeys, got %+v", specs["app"].ContainerEnvKeys)
+	}
+	// :-default must NOT be collected as an unset volume source var
+	unset := collectUnsetVolumeSourceVars(map[string]any{
+		"services": map[string]any{
+			"app": map[string]any{
+				"volumes": []any{"${DATA_DIR:-./default-data}:/data", "${OTHER_DIR-./other}:/other", "${MUST_SET}:/req"},
+			},
+		},
+	}, map[string]bool{})
+	if len(unset) != 1 || unset[0] != "MUST_SET" {
+		t.Fatalf("expected only MUST_SET as unset var (not :-default vars), got %v", unset)
+	}
+
+	// Required :? variable without .env must include create .env hint
+	reqDir := t.TempDir()
+	reqYml := `services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${PG_PASS:?database password required}
+`
+	if err := os.WriteFile(filepath.Join(reqDir, "compose.yaml"), []byte(reqYml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, reqErr := LoadSpecs(context.Background(), LoadOptions{WorkingDir: reqDir})
+	if reqErr == nil || !strings.Contains(reqErr.Error(), "create a .env file") {
+		t.Fatalf("expected create .env hint for missing :? var, got: %v", reqErr)
+	}
+
+	// feature/foo git-hint must NOT suggest `git fetch feature foo`
+	gitDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(gitDir, "compose.yaml"), []byte("services:\n  db:\n    image: postgres:17\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "t@example.com")
+	runGit("config", "user.name", "T")
+	runGit("add", "compose.yaml")
+	runGit("commit", "-m", "init")
+	_, _, gitErr := ResolveGitBasePairs(context.Background(), "feature/foo", LoadOptions{WorkingDir: gitDir})
+	if gitErr == nil || strings.Contains(gitErr.Error(), "git fetch feature foo") || !strings.Contains(gitErr.Error(), "git fetch origin feature/foo") {
+		t.Fatalf("expected `git fetch origin feature/foo` hint, got: %v", gitErr)
+	}
+}

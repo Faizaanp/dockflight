@@ -100,7 +100,7 @@ func isValidEnvKey(s string) bool {
 				return false
 			}
 		} else {
-			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
 				return false
 			}
 		}
@@ -108,7 +108,7 @@ func isValidEnvKey(s string) bool {
 	return true
 }
 
-var composeVarExprRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:[:?][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+var composeVarExprRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|-)[^}]*|[:?][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 
 func collectUnsetVolumeSourceVars(rawModel map[string]any, definedKeys map[string]bool) []string {
 	svcsMap, ok := rawModel["services"].(map[string]any)
@@ -119,9 +119,12 @@ func collectUnsetVolumeSourceVars(rawModel map[string]any, definedKeys map[strin
 	var out []string
 	addVars := func(s string) {
 		for _, m := range composeVarExprRe.FindAllStringSubmatch(s, -1) {
+			if m[2] == ":-" || m[2] == "-" {
+				continue // Expression already provides a default value; do not shadow it
+			}
 			name := m[1]
 			if name == "" {
-				name = m[2]
+				name = m[3]
 			}
 			if name == "" || seen[name] || definedKeys[name] {
 				continue
@@ -178,6 +181,9 @@ func extractRawCommand(raw any) []string {
 }
 
 func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceSpec, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	files, err := discoverFiles(opts.WorkingDir, opts.Files)
 	if err != nil {
 		return nil, "", err
@@ -293,6 +299,14 @@ func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceS
 		}
 	}
 	if err != nil {
+		if loadedEnvPath == "" {
+			lowerErr := strings.ToLower(err.Error())
+			if strings.Contains(lowerErr, "required variable") ||
+				strings.Contains(lowerErr, "is missing a value") ||
+				strings.Contains(lowerErr, "is not set") {
+				return nil, "", fmt.Errorf("%w (hint: create a .env file or pass --env-file <path>)", err)
+			}
+		}
 		return nil, "", err
 	}
 

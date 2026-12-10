@@ -39,6 +39,16 @@ func (e *codedError) Unwrap() error { return e.err }
 
 // Run executes the CLI and returns deterministic exit codes 0, 1, 2, or 3.
 func Run(args []string, stdout, stderr io.Writer) int {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--version" {
+			fmt.Fprintf(stdout, "dockflight version %s\n", Version)
+			return 0
+		}
+	}
+
 	gf := &GlobalFlags{}
 	root := &cobra.Command{
 		Use:           "dockflight",
@@ -49,6 +59,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	root.SetOut(stdout)
 	root.SetErr(stderr)
+	root.PersistentFlags().Bool("version", false, "Print dockflight version and exit")
 	root.PersistentFlags().StringVar(&gf.Format, "format", "table", "Output format: table, json, or markdown")
 	root.PersistentFlags().StringVar(&gf.Platform, "platform", "", "Target container platform (default linux/<GOARCH>)")
 	root.PersistentFlags().BoolVar(&gf.Strict, "strict", false, "Exit 1 on MEDIUM findings")

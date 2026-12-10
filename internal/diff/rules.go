@@ -2,6 +2,7 @@ package diff
 
 import (
 	"fmt"
+	"path"
 	"reflect"
 	"sort"
 	"strconv"
@@ -48,8 +49,8 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	oldRepo := normalizeRepoIdentity(oldSnap)
 	newRepo := normalizeRepoIdentity(newSnap)
 	sameRepo := oldRepo == newRepo
-	oldMaj, okMajO := parseStrictMajorForRepo(oldRepo, oldSnap.Tag)
-	newMaj, okMajN := parseStrictMajorForRepo(newRepo, newSnap.Tag)
+	oldMaj, okMajO := extractSnapshotMajor(oldRepo, oldSnap)
+	newMaj, okMajN := extractSnapshotMajor(newRepo, newSnap)
 	isMajorBump := sameRepo && okMajO && okMajN && newMaj > oldMaj
 
 	var oldVolList, newVolList []string
@@ -102,13 +103,6 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	}
 
 	// Rule 3: VOLUME_PATH_CHANGED (skipping volumes already grouped into Rule 2)
-	hasAnyAddedVol := false
-	for _, nv := range newVolList {
-		if !oldSnap.Volumes[nv] {
-			hasAnyAddedVol = true
-			break
-		}
-	}
 	for _, ov := range oldVolList {
 		if !newSnap.Volumes[ov] && !groupedOldVols[ov] {
 			if mnt, ok := matchingMount(ov, spec.Mounts); ok {
@@ -137,7 +131,9 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 					pinnedKey := ""
 					for _, k := range unionKeys(oldSnap.Env, newSnap.Env) {
 						if spec.ContainerEnvKeys[k] && !isIgnoredEnvKey(k) {
-							if ovEnv, okO := oldSnap.Env[k]; okO && isPathLikeEnv(k, ovEnv) && isWithinMount(ovEnv, mnt.Target) {
+							if ovEnv, okO := oldSnap.Env[k]; okO && isPathLikeEnv(k, ovEnv) &&
+								isWithinMount(ovEnv, mnt.Target) &&
+								(isWithinMount(ovEnv, ov) || isWithinMount(ov, ovEnv)) {
 								pinnedKey = k
 								break
 							}
@@ -154,16 +150,16 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 						continue
 					}
 				}
-				// NF3: If the image dropped VOLUME metadata without adding any new VOLUME
-				// while keeping WORKDIR inside the user's mount (e.g. Redis 7 -> 8 keeping WORKDIR /data),
-				// downgrade to INFO.
-				if !hasAnyAddedVol && newSnap.WorkingDir != "" && isWithinMount(newSnap.WorkingDir, mnt.Target) {
+				// NF3: If the image dropped VOLUME metadata while keeping WORKDIR equal to
+				// the removed volume path inside the user's mount (e.g. Redis 7 -> 8 keeping WORKDIR /data),
+				// downgrade to INFO even if unrelated volumes were added elsewhere.
+				if newSnap.WorkingDir != "" && normWorkdir(newSnap.WorkingDir) == path.Clean(ov) && isWithinMount(normWorkdir(newSnap.WorkingDir), mnt.Target) {
 					out = append(out, makeFinding("VOLUME_PATH_CHANGED", SeverityInfo, spec.Name, oldSnap, newSnap,
-						fmt.Sprintf("Image stopped declaring VOLUME %s (WORKDIR still %s)", ov, newSnap.WorkingDir),
-						[]string{fmt.Sprintf("Image no longer declares VOLUME %s, but WORKDIR remains %s inside mount %s", ov, newSnap.WorkingDir, mnt.Target)},
+						fmt.Sprintf("Image stopped declaring VOLUME %s (WORKDIR still %s)", ov, normWorkdir(newSnap.WorkingDir)),
+						[]string{fmt.Sprintf("Image no longer declares VOLUME %s, but WORKDIR remains %s inside mount %s", ov, normWorkdir(newSnap.WorkingDir), mnt.Target)},
 						fmt.Sprintf("volumes mount `%s`", mnt.Target),
 						"Your Compose mount still persists this path; the image only dropped the Dockerfile VOLUME declaration.",
-						fmt.Sprintf("No mount change needed if data remains in `%s`; check upstream release notes to confirm.", newSnap.WorkingDir)))
+						fmt.Sprintf("No mount change needed if data remains in `%s`; check upstream release notes to confirm.", normWorkdir(newSnap.WorkingDir))))
 					continue
 				}
 				out = append(out, makeFinding("VOLUME_PATH_CHANGED", SeverityHigh, spec.Name, oldSnap, newSnap,
@@ -352,14 +348,20 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 	} else if isMajorBump {
 		sev := SeverityInfo
 		impact := fmt.Sprintf("Image major version increased (%d -> %d); review upstream changelog for app-level breaking changes.", oldMaj, newMaj)
+		fix := "Check upstream major-upgrade notes before deploying."
 		if isStatefulDatabaseRepo(newRepo) {
-			sev = SeverityHigh
-			impact = fmt.Sprintf("Stateful database major upgrade (%d -> %d) typically requires logical dump/restore or offline upgrade tooling.", oldMaj, newMaj)
+			if len(spec.Mounts) > 0 {
+				sev = SeverityHigh
+				impact = fmt.Sprintf("Stateful database major upgrade (%d -> %d) typically requires logical dump/restore or offline upgrade tooling.", oldMaj, newMaj)
+				fix = "Back up persistent volumes and check upstream major-upgrade notes."
+			} else {
+				impact = fmt.Sprintf("Stateful database major upgrade (%d -> %d) with no mounted volumes in Compose (ephemeral storage); review upstream changelog for protocol or config changes.", oldMaj, newMaj)
+			}
 		}
 		out = append(out, makeFinding("MAJOR_VERSION_BUMP", sev, spec.Name, oldSnap, newSnap,
 			fmt.Sprintf("Major version bump: %d -> %d", oldMaj, newMaj),
 			[]string{fmt.Sprintf("Image major version jumped: %d -> %d", oldMaj, newMaj)},
-			"", impact, "Back up persistent volumes and check upstream major-upgrade notes."))
+			"", impact, fix))
 	}
 
 	// Rule 14: UNPINNED_TAG
@@ -368,7 +370,7 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 			"Unpinned image tag",
 			[]string{"Current or target reference uses `:latest` or omits an explicit tag/digest"},
 			"", "Unpinned tag; results reflect remote registry state at time of run.",
-			"Pin explicit version tags (or use `dockflight lock` in v0.3) for reproducible checks."))
+			"Pin explicit version tags (or run `dockflight lock`) for reproducible checks."))
 	}
 
 	return out
@@ -387,7 +389,7 @@ func isNumericUID(u string) bool {
 func normUser(u string) string {
 	s := strings.TrimSpace(u)
 	switch s {
-	case "", "root", "0", "0:0", "root:root":
+	case "", "root", "0", "0:0", "root:root", "0:root", "root:0":
 		return "0"
 	default:
 		return s
@@ -399,7 +401,7 @@ func normWorkdir(w string) string {
 	if s == "" {
 		return "/"
 	}
-	return s
+	return path.Clean(s)
 }
 
 func stringSlicesEqual(a, b []string) bool {

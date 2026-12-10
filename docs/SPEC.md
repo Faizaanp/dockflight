@@ -51,7 +51,7 @@ Self-hosters and small teams update Compose stacks manually (especially since `c
 |---|---|---|
 | `dockflight diff <imageA> <imageB>` | **v0.1 (M1)** | Raw OCI contract diff between any two refs (`ServiceSpec == nil`). No Compose file, no daemon. |
 | `dockflight check --target svc=img[:tag]` | **v0.1 (M1)** | Loads Compose + `.env`. Compares targeted service(s) in Compose against `--target` (repeatable; also accepts tag-only shorthand `svc=:18`). |
-| `dockflight check --base-file <old.yml> [-f <new.yml>]` | **v0.1 (M1)** | Compares every service present in both files whose `image:` changed, evaluating rules against **`<new.yml>`'s `ServiceSpec`** (so PRs that already updated mounts/env alongside the image bump pass cleanly). Newly added services are skipped. |
+| `dockflight check --base-file <old.yml> [-f <new.yml>]` | **v0.1 (M1)** | Compares every service present in both files whose `image:` changed, evaluating rules against **`<new.yml>`'s `ServiceSpec`** (so PRs that already updated mounts/env alongside the image bump clear `CRITICAL` collisions; stateful DB major upgrades still emit `MAJOR_VERSION_BUMP`). Newly added services are skipped. |
 | `dockflight check --git-base <ref>` | **v0.1 (M1)** | Resolves repo-root-relative POSIX path(s) of `-f` via `git rev-parse --show-toplevel` and reads `<ref>:<relpath>` via `git show`. Skips cleanly if the Compose file is brand-new in the branch. |
 | `dockflight check` *(no target/base)* | **v0.3 (M3)** | In v0.1/v0.2, exits `3` with hint: `specify --target, --base-file, or --git-base (lockfile/daemon support in v0.3)`. In v0.3, compares against `dockflight.lock` or running daemon digest (catches silent `:latest` rebuilds). |
 | `dockflight lock` & `dockflight check --latest` | **v0.3 (M3)** | Writes pinned digests to `dockflight.lock`; discovers newest semver tag preserving flavor suffixes (`-alpine`, `-bookworm`). |
@@ -150,8 +150,8 @@ flowchart LR
 ## 5. Deterministic Rule Engine (v2.3)
 
 Signature: `Evaluate(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []Finding`
-- **Fast-path:** If `oldSnap.Digest == newSnap.Digest` and target platform is supported, return zero findings immediately.
-- **Standalone `diff` mode (`spec == nil`):** Reports all contract changes (`PLATFORM_DROPPED`, `VOLUME`, `USER`, `ENTRYPOINT`, `CMD`, `EXPOSE`, `WORKDIR`, `HEALTHCHECK`, `STOPSIGNAL`, and non-ignored `ENV` additions/removals/changes) without Compose filtering.
+- **Fast-path:** If `oldSnap.Digest == newSnap.Digest` and target platform is supported, skip contract diffing (still emitting `UNPINNED_TAG` `INFO` if either ref is unpinned).
+- **Standalone `diff` mode (`spec == nil`):** Reports all contract changes (`PLATFORM_DROPPED`, `VOLUME`, `USER`, `ENTRYPOINT`, `CMD`, `EXPOSE`, `WORKDIR`, `HEALTHCHECK`, `STOPSIGNAL`, non-ignored `ENV` additions/removals/changes, `MAJOR_VERSION_BUMP`, `IMAGE_REPO_CHANGED`, and `UNPINNED_TAG`) without Compose filtering.
 
 **Container Path Helper (Windows-Safe):**
 - **CRITICAL IMPLEMENTATION RULE:** Always use Go's POSIX **`path`** package (`path.Clean`), **never `path/filepath`** (which converts `/` to `\` on Windows hosts!).
@@ -163,25 +163,27 @@ Signature: `Evaluate(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []Findi
 - `MappedContainerPorts`: normalized `<port>/<proto>` (`"8080:80"` → `"80/tcp"`)
 - `HasExplicitUser`, `HasExplicitEntrypoint`, `HasExplicitCommand`, `CommandArgs []string`, `HasExplicitWorkdir`, `HealthDependents []string`
 
-**Path-like ENV heuristic:** Key matches `PGDATA`, `*DATA*`, `*_DIR`, `*_PATH`, `*_HOME`, or value starts with `/`.  
-**ENV Noise Ignore-List:** `PATH`, `*_VERSION`, `*_SHA256`, `*_SHA512`, `*_DOWNLOAD_URL`, `GPG_KEYS`, `GOSU_VERSION`, `PG_MAJOR`, `DEBIAN_FRONTEND`, `LANG`, `LC_*`, `TZ`, `BUILD_*`. *(`*_URL` is NOT ignored so `DATABASE_URL` / `REDIS_URL` changes surface.)*
+**Path-like ENV heuristic:** Key matches `PGDATA`, `DATA_DIR`, `*_DATA`, `*_DATA_DIR`, `*_DIR`, `*_PATH`, `*_HOME`, or value starts with `/` (excluding URLs containing `://`).  
+**ENV Noise Ignore-List:** `PATH`, `*_VERSION`, `*_MAJOR`, `*_SHA256`, `*_SHA512`, `*_DOWNLOAD_URL`, `*_DOWNLOAD_SHA`, `*_LLVM_DEPS`, `GPG_KEYS`, `GPG_KEY`, `GOSU_VERSION`, `PG_MAJOR`, `DEBIAN_FRONTEND`, `LANG`, `LC_*`, `TZ`, `BUILD_*`, `SOURCE_*`, and build/provenance suffixes (`*_BUILD*`, `*_SOURCE_*`, `*_COMMIT_SHA`, `*_GIT_*`). *(`*_URL` is NOT ignored so `DATABASE_URL` / `REDIS_URL` changes surface.)*
 
 | # | Rule ID | Severity | Trigger & Exact Preconditions |
 |---|---|---|---|
 | 1 | `PLATFORM_DROPPED` | **CRITICAL** | Multi-arch index of `newSnap` lacks target `--platform`, **OR** `newSnap` is a single-platform manifest whose `ConfigFile.OS`/`Architecture` doesn't match target `--platform`. |
 | 2 | `DATA_PATH_OUTSIDE_MOUNT` *(grouped)* | **CRITICAL** | Path-like `ENV` default changes, key not in `ContainerEnvKeys`, `old` path satisfied `isWithinMount` for a user mount, and `new` path is outside all user mounts. **Groups** any correlated `VOLUME` path change into one finding with multiple evidence lines + remediation hint. |
-| 3 | `VOLUME_PATH_CHANGED` | **HIGH** / **MEDIUM** | **HIGH:** Declared `VOLUME` in `oldSnap` is removed in `newSnap` and user mounts that path (unless grouped into Rule 2). **MEDIUM:** `newSnap` declares a new `VOLUME` not covered by any user mount (`isWithinMount` check), warning of silent anonymous volume creation. |
+| 3 | `VOLUME_PATH_CHANGED` | **HIGH** / **MEDIUM** / **INFO** | **HIGH:** Declared `VOLUME` in `oldSnap` is removed in `newSnap` and user mounts that path (unless grouped into Rule 2 or covered by a parent replacement volume inside the same mount). **MEDIUM:** `newSnap` declares a new `VOLUME` not covered by any user mount (`isWithinMount` check), warning of silent anonymous volume creation. **INFO:** Metadata-only `VOLUME` drop where `WORKDIR` still equals the removed volume path inside the user's mount, or parent replacement while the relevant path-like `ENV` is pinned. |
 | 4 | `USER_UID_CHANGED` | **CRITICAL** (bind) / **HIGH** (volume) / **MEDIUM** (named) | `Config.User` changes and `!HasExplicitUser`. `CRITICAL` with bind mounts; `HIGH` with named volumes only. Downgrade to `MEDIUM` with explanation if either side is a non-numeric username (`postgres` vs `999`, since `/etc/passwd` lives in layers). |
 | 5 | `ENTRYPOINT_CHANGED` | **HIGH** / **INFO** | `Entrypoint` changes: `HIGH` if `HasExplicitCommand && !HasExplicitEntrypoint` (user args now feed a different binary). Drops to `INFO` if `HasExplicitEntrypoint` (Compose `entrypoint:` overrides image entrypoint and clears image `CMD`). |
-| 6 | `ENV_DEFAULT_CHANGED` | **HIGH** / **MEDIUM** / **INFO** | Non-ignored `ENV` default changes, key not in `ContainerEnvKeys`, and Rule 2 didn't fire. Path-like vars: **`HIGH` only if old/new path overlaps a user mount (`isWithinMount`) or appears in `CommandArgs`**, otherwise **`INFO`** (keeps `JAVA_HOME` / `PYTHONHOME` bumps quiet). Non-path config vars: **`MEDIUM`**. |
+| 6 | `ENV_DEFAULT_CHANGED` | **HIGH** / **MEDIUM** / **INFO** | Non-ignored `ENV` default changes, key not in `ContainerEnvKeys`, and Rule 2 didn't fire. Path-like vars: **`HIGH` only if old/new path overlaps a user mount (`isWithinMount`) or appears in `CommandArgs`** (downgraded to **`INFO`** when both old and new paths stay inside the same mount during a stateful DB major upgrade), otherwise **`INFO`** (keeps `JAVA_HOME` / `PYTHONHOME` bumps quiet). Non-path config vars: **`MEDIUM`**. |
 | 7 | `ENV_DEFAULT_REMOVED` | **MEDIUM** | Non-ignored `ENV` key present in `oldSnap` is removed in `newSnap`, and key is not in `ContainerEnvKeys`. |
 | 8 | `EXPOSED_PORT_CHANGED` | **MEDIUM** | Port mapped in `MappedContainerPorts` **was present in `oldSnap.ExposedPorts`** and is **absent in `newSnap.ExposedPorts`**. *(Skipped if `oldSnap` never declared `EXPOSE`.)* Wording: *"image no longer declares port X (likely port change)"*. |
 | 9 | `HEALTHCHECK_CHANGED` | **HIGH** (removed) / **MEDIUM** (changed) | `Config.Healthcheck` removed or modified while `len(HealthDependents) > 0` (`depends_on: condition: service_healthy`). |
 | 10 | `WORKDIR_CHANGED` | **MEDIUM** | `WorkingDir` changes, `!HasExplicitWorkdir`, and `CommandArgs` contains a relative path (`./...` or relative token). *(Never checks bind mount sources.)* |
 | 11 | `CMD_CHANGED` | **MEDIUM** / **INFO** | `Cmd` changes and `!HasExplicitCommand && !HasExplicitEntrypoint`. `MEDIUM` if `Entrypoint` is empty; `INFO` otherwise. |
 | 12 | `STOPSIGNAL_CHANGED` | **INFO** | `StopSignal` changes (normalizing empty string as `SIGTERM`). |
-| 13 | `MAJOR_VERSION_BUMP` / `IMAGE_REPO_CHANGED` | **HIGH** (stateful) / **INFO** (other) | If normalized repository names differ (`mysql` → `mariadb`), emit `IMAGE_REPO_CHANGED` (`MEDIUM`) and skip semver comparison. Otherwise, on strict semver major increase (`17-alpine` → `18-alpine`; **skips CalVer** like `2025.12` → `2026.01`), emit `HIGH` for stateful DB allowlist (`postgres`, `mysql`, `mariadb`, `mongo`, `redis`, `valkey`, `elasticsearch`, `opensearch`) and `INFO` otherwise. |
-| 14 | `UNPINNED_TAG` | **INFO** | Target or current ref uses `:latest` or omits a tag/digest (*"unpinned tag; results reflect remote state at time of run"*). |
+| 13 | `MAJOR_VERSION_BUMP` | **HIGH** (mounted stateful DB) / **INFO** (other) | On strict semver major increase on the same normalized repo (`17-alpine` → `18-alpine`, with label/env fallback for floating tags like `mariadb:lts`; **skips CalVer** like `2025.12` or `24.04.1`), emit `HIGH` for mounted stateful DB allowlist (`postgres`, `mysql`, `mariadb`, `mongo`, `redis`, `valkey`, `elasticsearch`, `opensearch`) and `INFO` otherwise (including unmounted ephemeral DB/cache services). |
+| 14 | `IMAGE_REPO_CHANGED` | **MEDIUM** | Normalized registry/repository identity changed (`mysql` → `mariadb`, `redis` → `valkey`, or cross-registry move); skips semver major comparison. |
+| 15 | `UNPINNED_TAG` | **INFO** | Target or current ref uses `:latest` or omits a tag/digest (*"unpinned tag; results reflect remote state at time of run"*). |
+| 16 | `RELEASE_NOTES_ADVISORY` | **MEDIUM** / **INFO** *(advisory)* | Upstream GitHub Releases notes (v0.2) contain breaking/migration keywords (`INFO`) and/or mention configured Compose env keys, mount targets, or command flags (`MEDIUM` when combined with breaking keywords). |
 
 **Mandatory Footer (All Output Formats):**
 > *Checked: OCI image contract (platform, env, user, entrypoint/cmd, ports, volumes, workdir, healthcheck, stopsignal). Not checked: application config syntax, database on-disk format migrations, or scripts inside image layers. Read upstream release notes.*
@@ -241,7 +243,7 @@ dockflight/
 
 ### Milestone 2 — `v0.2.0` (Week 2: Action & Release Notes → **Public Launch**)
 - **Official GitHub Action (`action.yml`):** Automatically fetches the PR base SHA (`git fetch --no-tags --depth=1 origin ${{ github.event.pull_request.base.sha }}` so default shallow clones work out-of-the-box!), runs `dockflight check --git-base <base_sha> --format markdown`, and posts/updates one sticky PR comment.
-- **Advisory Release-Notes Scanner (`internal/releases/`):** Resolves `org.opencontainers.image.source` (silent skip if absent + embedded repo map for top official images like `postgres`/`redis`/`nginx`), fetches GitHub Releases (supports `GITHUB_TOKEN`), flags breaking keywords + mentions of the user's configured `ContainerEnvKeys` and mount paths. Strictly advisory (`INFO`/`MEDIUM`, never `CRITICAL`).
+- **Advisory Release-Notes Scanner (`internal/releases/`):** Resolves `org.opencontainers.image.source` (silent skip if absent + embedded repo map for official images publishing GitHub Releases such as `redis`, `valkey`, `traefik`, `caddy`, `grafana`, `immich`; upstream `postgres/postgres` publishes no GitHub Releases), fetches GitHub Releases (with direct `/releases/tags/<tag>` fallback and `GITHUB_TOKEN` support), flags breaking/migration keywords + mentions of configured `ContainerEnvKeys`, mount paths, and `command:` flags. Strictly advisory (`INFO`/`MEDIUM`, never `CRITICAL`).
 
 ### Milestone 3 — `v0.3.0` (Week 3: Lockfile, Daemon & Packaging)
 - `dockflight lock` + plain `dockflight check` against `dockflight.lock` (catches floating `:latest` rebuilds).

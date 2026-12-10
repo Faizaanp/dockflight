@@ -47,7 +47,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}
 	ua := opts.UserAgent
 	if ua == "" {
-		ua = "dockflight/v0.2.0"
+		ua = "dockflight/v0.3.0"
 	}
 	rOpts := []remote.Option{
 		remote.WithAuthFromKeychain(authn.DefaultKeychain),

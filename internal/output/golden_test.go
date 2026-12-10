@@ -277,4 +277,28 @@ func TestUntrustedMetadataSanitization(t *testing.T) {
 	if !strings.Contains(md, "&lt;script>") || !strings.Contains(md, "a -> b") {
 		t.Fatalf("markdown output should escape '<' while preserving '->':\n%s", md)
 	}
+
+	// Markdown evidence must escape [links](url) and backticks
+	linkRep := diff.Report{
+		Mode:     "diff",
+		Platform: "linux/amd64",
+		Services: []diff.ServiceReport{{
+			OldRef: "a:1", NewRef: "a:2",
+			Findings: []diff.Finding{{
+				RuleID:   "ENV_DEFAULT_CHANGED",
+				Severity: diff.SeverityMedium,
+				OldRef:   "a:1", NewRef: "a:2",
+				Evidence: []string{"ENV X changed: a -> [click](https://evil.example) `code`"},
+				Impact:   "changed",
+				DocsURL:  diff.DocsURLFor("ENV_DEFAULT_CHANGED"),
+			}},
+		}},
+	}
+	var linkBuf bytes.Buffer
+	if err := Render(&linkBuf, "markdown", linkRep, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(linkBuf.String(), "[click](https://evil.example)") || strings.Contains(linkBuf.String(), "`code`") {
+		t.Fatalf("markdown evidence did not escape links/backticks:\n%s", linkBuf.String())
+	}
 }

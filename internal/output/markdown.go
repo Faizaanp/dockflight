@@ -38,7 +38,7 @@ func renderMarkdown(w io.Writer, report diff.Report) error {
 			}
 			fmt.Fprintf(&b, "### [%s] %s — [`%s`](%s)\n", f.Severity.String(), target, sanitizeMarkdownCode(f.RuleID), sanitizeLine(f.DocsURL))
 			for _, ev := range f.Evidence {
-				fmt.Fprintf(&b, "- %s\n", sanitizeMarkdownText(ev))
+				fmt.Fprintf(&b, "- %s\n", sanitizeMarkdownEvidence(ev))
 			}
 			if f.ComposeCollide != "" {
 				fmt.Fprintf(&b, "- **Collides with:** %s\n", sanitizeMarkdownText(f.ComposeCollide))

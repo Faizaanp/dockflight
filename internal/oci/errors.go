@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
@@ -21,6 +22,11 @@ func IsHeadUnsupported(err error) bool {
 
 // FormatRegistryError wraps registry transport errors with actionable exit-3 diagnostics.
 func FormatRegistryError(rawRef string, ref name.Reference, err error) error {
+	trimmed := strings.TrimSpace(rawRef)
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		suggested := strings.TrimPrefix(strings.TrimPrefix(trimmed, "http://"), "https://")
+		return fmt.Errorf("invalid image reference %q: omit the http:// or https:// scheme (try %q)", rawRef, suggested)
+	}
 	var tErr *transport.Error
 	if errors.As(err, &tErr) {
 		reg := ""

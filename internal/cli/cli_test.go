@@ -14,7 +14,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/faizaanp/dockflight/internal/compose"
 	"github.com/faizaanp/dockflight/internal/daemon"
 	"github.com/faizaanp/dockflight/internal/diff"
 	"github.com/faizaanp/dockflight/internal/lock"
@@ -769,5 +771,78 @@ func TestCLILatestAndDaemonModes(t *testing.T) {
 	code = Run([]string{"check", "-f", cFile, "--daemon", "--platform", "linux/amd64", "--no-cache", "--no-releases"}, &out, &errBuf)
 	if code != 3 || !strings.Contains(errBuf.String(), "No such image") {
 		t.Fatalf("expected exit 3 on daemon error, got code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestCLITimeoutNeverFailsOpenAndSubcommandVersion(t *testing.T) {
+	reg := registry.New()
+	var slow atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() {
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		reg.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	oldRef := pushImg(t, host, "library/redis:7", v1.ConfigFile{OS: "linux", Architecture: "amd64"})
+	newRef := pushImg(t, host, "library/redis:8", v1.ConfigFile{OS: "linux", Architecture: "amd64"})
+
+	// 1. Direct semaphore-cancel test: pre-cancelled context must ALWAYS return an error (never fail open).
+	client, err := oci.NewClient(oci.ClientOptions{Platform: diff.PlatformSpec{OS: "linux", Arch: "amd64"}, NoCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := []compose.TargetPair{{
+		Service: "cache",
+		OldRef:  oldRef,
+		NewRef:  newRef,
+		Spec:    &diff.ServiceSpec{Name: "cache", Image: oldRef},
+	}}
+	for i := 0; i < 50; i++ {
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reps, err := evaluatePairsConcurrently(cancelledCtx, client, nil, nil, pairs, diff.PlatformSpec{OS: "linux", Arch: "amd64"}, 4)
+		if err == nil || len(reps) > 0 {
+			t.Fatalf("iteration %d: pre-cancelled evaluatePairsConcurrently failed open: reps=%+v err=%v", i, reps, err)
+		}
+	}
+
+	dir := t.TempDir()
+	cFile := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(cFile, []byte("services:\n  cache:\n    image: "+oldRef+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. End-to-end CLI timeout test against slow registry: must ALWAYS exit 3 (never fail open to 0).
+	slow.Store(true)
+	for i := 0; i < 10; i++ {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"check", "-f", cFile, "--target", "cache=" + newRef, "--timeout", "15ms", "--no-cache", "--no-releases"}, &stdout, &stderr)
+		if code != 3 {
+			t.Fatalf("iteration %d: --timeout 15ms failed open with exit %d (stdout=%q stderr=%q)", i, code, stdout.String(), stderr.String())
+		}
+		if strings.Contains(stdout.String(), "0 issues") {
+			t.Fatalf("iteration %d: --timeout 15ms rendered false-clean report: %q", i, stdout.String())
+		}
+	}
+
+	// 3. --version must exit 0 on root and all subcommands
+	for _, args := range [][]string{
+		{"--version"},
+		{"check", "--version"},
+		{"diff", "--version"},
+		{"lock", "--version"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := Run(args, &stdout, &stderr)
+		if code != 0 || !strings.Contains(stdout.String(), Version) {
+			t.Fatalf("args %v: expected exit 0 with version %q, got code=%d stdout=%q stderr=%q", args, Version, code, stdout.String(), stderr.String())
+		}
 	}
 }

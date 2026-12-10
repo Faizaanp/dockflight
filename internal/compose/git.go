@@ -51,8 +51,16 @@ func ExportGitBaseFiles(ctx context.Context, gitRef string, files []string, wd s
 		fetchRef := gitRef
 		if !strings.HasPrefix(gitRef, "refs/") {
 			if rem, br, ok := strings.Cut(gitRef, "/"); ok && rem != "" && br != "" {
-				fetchRemote = rem
-				fetchRef = br
+				if rem == "origin" || rem == "upstream" {
+					fetchRemote = rem
+					fetchRef = br
+				} else {
+					checkRem := exec.CommandContext(ctx, "git", "-C", repoRoot, "remote", "get-url", rem)
+					if checkRem.Run() == nil {
+						fetchRemote = rem
+						fetchRef = br
+					}
+				}
 			}
 		}
 		return nil, func() {}, fmt.Errorf(
@@ -82,7 +90,7 @@ func ExportGitBaseFiles(ctx context.Context, gitRef string, files []string, wd s
 		}
 		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			cleanup()
-			return nil, func() {}, fmt.Errorf("compose file %q is outside git repository root %q", normAbsF, repoRoot)
+			return nil, func() {}, fmt.Errorf("compose file '%s' is outside git repository root '%s'", normAbsF, repoRoot)
 		}
 		posixRel := filepath.ToSlash(rel)
 		var stdout, stderr bytes.Buffer

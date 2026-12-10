@@ -54,6 +54,15 @@ func newLockCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 			loadOpts := compose.LoadOptions{Files: files, EnvFile: envFile, Stderr: stderr}
 			specs, _, err := compose.LoadSpecs(ctx, loadOpts)
 			if err != nil {
+				if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				}
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				if gf.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) {
+					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				}
 				return err
 			}
 
@@ -145,6 +154,10 @@ func fetchLockedServicesConcurrently(ctx context.Context, client *oci.Client, sp
 			select {
 			case sem <- struct{}{}:
 			case <-fetchCtx.Done():
+				errOnce.Do(func() {
+					firstErr = fmt.Errorf("service %s: %w", name, fetchCtx.Err())
+					cancel()
+				})
 				return
 			}
 			defer func() { <-sem }()
@@ -186,6 +199,9 @@ func fetchLockedServicesConcurrently(ctx context.Context, client *oci.Client, sp
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	out := make(map[string]lock.LockedService, len(entries))

@@ -43,6 +43,16 @@ func sanitizeMarkdownText(s string) string {
 	return strings.ReplaceAll(sanitizeLine(s), "<", "&lt;")
 }
 
+// sanitizeMarkdownEvidence neutralizes HTML tags, markdown links/images, and backticks
+// in untrusted OCI evidence strings rendered into GitHub PR comments.
+func sanitizeMarkdownEvidence(s string) string {
+	s = sanitizeMarkdownText(s)
+	s = strings.ReplaceAll(s, "[", `\[`)
+	s = strings.ReplaceAll(s, "]", `\]`)
+	s = strings.ReplaceAll(s, "`", `\`+"`")
+	return s
+}
+
 // sanitizeMarkdownCode sanitizes untrusted text placed inside inline code / table cells.
 func sanitizeMarkdownCode(s string) string {
 	s = sanitizeMarkdownText(s)

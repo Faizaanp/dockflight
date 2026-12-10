@@ -94,8 +94,8 @@ func evaluateStandalone(oldSnap, newSnap *ImageSnapshot) []Finding {
 			"Cross-repository migrations (e.g. mysql -> mariadb, redis -> valkey) may have subtle config or on-disk differences.",
 			"Review upstream migration guide before starting against existing volumes."))
 	} else {
-		oldMaj, okO := parseStrictMajorForRepo(oldRepo, oldSnap.Tag)
-		newMaj, okN := parseStrictMajorForRepo(newRepo, newSnap.Tag)
+		oldMaj, okO := extractSnapshotMajor(oldRepo, oldSnap)
+		newMaj, okN := extractSnapshotMajor(newRepo, newSnap)
 		if okO && okN && newMaj > oldMaj {
 			sev := SeverityInfo
 			impact := fmt.Sprintf("Image major version increased (%d -> %d); review upstream changelog for app-level breaking changes.", oldMaj, newMaj)
@@ -116,7 +116,7 @@ func evaluateStandalone(oldSnap, newSnap *ImageSnapshot) []Finding {
 			"Unpinned image tag",
 			[]string{"Current or target reference uses `:latest` or omits an explicit tag/digest"},
 			"", "Unpinned tag; results reflect remote registry state at time of run.",
-			"Pin explicit version tags (or use `dockflight lock` in v0.3) for reproducible checks."))
+			"Pin explicit version tags (or run `dockflight lock`) for reproducible checks."))
 	}
 	return out
 }
@@ -180,14 +180,60 @@ func normSignal(s string) string {
 		return "SIGINT"
 	case "3", "QUIT":
 		return "SIGQUIT"
+	case "4", "ILL":
+		return "SIGILL"
+	case "5", "TRAP":
+		return "SIGTRAP"
+	case "6", "ABRT", "IOT":
+		return "SIGABRT"
+	case "7", "BUS":
+		return "SIGBUS"
+	case "8", "FPE":
+		return "SIGFPE"
 	case "9", "KILL":
 		return "SIGKILL"
-	case "15", "TERM":
-		return "SIGTERM"
 	case "10", "USR1":
 		return "SIGUSR1"
+	case "11", "SEGV":
+		return "SIGSEGV"
 	case "12", "USR2":
 		return "SIGUSR2"
+	case "13", "PIPE":
+		return "SIGPIPE"
+	case "14", "ALRM":
+		return "SIGALRM"
+	case "15", "TERM":
+		return "SIGTERM"
+	case "17", "CHLD", "CLD":
+		return "SIGCHLD"
+	case "18", "CONT":
+		return "SIGCONT"
+	case "19", "STOP":
+		return "SIGSTOP"
+	case "20", "TSTP":
+		return "SIGTSTP"
+	case "21", "TTIN":
+		return "SIGTTIN"
+	case "22", "TTOU":
+		return "SIGTTOU"
+	case "23", "URG":
+		return "SIGURG"
+	case "24", "XCPU":
+		return "SIGXCPU"
+	case "25", "XFSZ":
+		return "SIGXFSZ"
+	case "26", "VTALRM":
+		return "SIGVTALRM"
+	case "27", "PROF":
+		return "SIGPROF"
+	case "28", "WINCH":
+		return "SIGWINCH"
+	case "29", "IO", "POLL":
+		return "SIGIO"
+	case "30", "PWR":
+		return "SIGPWR"
+	case "31", "SYS":
+		return "SIGSYS"
 	}
 	if !strings.HasPrefix(t, "SIG") && len(t) > 0 && t[0] >= 'A' && t[0] <= 'Z' {
 		return "SIG" + t

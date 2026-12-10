@@ -17,13 +17,34 @@ func isWithinMount(containerPath, mountTarget string) bool {
 	return cleanPath == cleanMount || strings.HasPrefix(cleanPath, cleanMount+"/")
 }
 
+func mountTypePriority(t string) int {
+	switch t {
+	case "bind":
+		return 3
+	case "volume":
+		return 2
+	default:
+		return 1
+	}
+}
+
 func matchingMount(containerPath string, mounts []MountSpec) (MountSpec, bool) {
+	var best MountSpec
+	bestLen := -1
 	for _, m := range mounts {
-		if isWithinMount(containerPath, m.Target) {
-			return m, true
+		if !isWithinMount(containerPath, m.Target) {
+			continue
+		}
+		cleanLen := len(path.Clean(m.Target))
+		if cleanLen > bestLen || (cleanLen == bestLen && mountTypePriority(m.Type) > mountTypePriority(best.Type)) {
+			best = m
+			bestLen = cleanLen
 		}
 	}
-	return MountSpec{}, false
+	if bestLen < 0 {
+		return MountSpec{}, false
+	}
+	return best, true
 }
 
 func isPathLikeEnv(key, val string) bool {
@@ -44,30 +65,45 @@ var relativeFileExts = []string{
 	".yml", ".yaml", ".json", ".toml", ".conf", ".cfg", ".ini", ".env", ".sql",
 }
 
+func splitShellTokens(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '`', '<', '>':
+			return true
+		default:
+			return false
+		}
+	})
+}
+
 func commandHasRelativePath(args []string) bool {
 	for _, a := range args {
-		tok := strings.TrimSpace(a)
-		if tok == "" || strings.Contains(tok, "://") {
-			continue
-		}
-		if strings.HasPrefix(tok, "-") {
-			if _, val, ok := strings.Cut(tok, "="); ok {
-				tok = strings.TrimSpace(val)
-			} else {
+		for _, field := range splitShellTokens(a) {
+			tok := strings.Trim(field, "\"'")
+			if tok == "" || strings.Contains(tok, "://") {
 				continue
 			}
-		}
-		if tok == "" || strings.HasPrefix(tok, "/") || strings.Contains(tok, "://") {
-			continue
-		}
-		if strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "../") || strings.Contains(tok, "/") {
-			return true
-		}
-		if !strings.Contains(tok, ":") {
-			lower := strings.ToLower(tok)
-			for _, ext := range relativeFileExts {
-				if strings.HasSuffix(lower, ext) && len(lower) > len(ext) {
-					return true
+			if strings.HasPrefix(tok, "-") {
+				if _, val, ok := strings.Cut(tok, "="); ok {
+					tok = strings.Trim(strings.TrimSpace(val), "\"'")
+				} else {
+					continue
+				}
+			} else if _, val, ok := strings.Cut(tok, "="); ok {
+				tok = strings.Trim(strings.TrimSpace(val), "\"'")
+			}
+			if tok == "" || strings.HasPrefix(tok, "/") || strings.Contains(tok, "://") {
+				continue
+			}
+			if strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "../") || strings.Contains(tok, "/") {
+				return true
+			}
+			if !strings.Contains(tok, ":") {
+				lower := strings.ToLower(tok)
+				for _, ext := range relativeFileExts {
+					if strings.HasSuffix(lower, ext) && len(lower) > len(ext) {
+						return true
+					}
 				}
 			}
 		}
@@ -82,16 +118,24 @@ func commandReferencesPath(args []string, p string) bool {
 	}
 	cleanP := path.Clean(p)
 	for _, a := range args {
-		for _, field := range strings.Fields(a) {
-			tok := strings.Trim(field, "\"'`;")
+		for _, field := range splitShellTokens(a) {
+			tok := strings.Trim(field, "\"'$")
 			if tok == "" {
 				continue
 			}
 			candidates := []string{tok}
 			if _, val, ok := strings.Cut(tok, "="); ok {
-				val = strings.Trim(val, "\"'`;")
+				val = strings.Trim(val, "\"'")
 				if val != "" {
 					candidates = append(candidates, val)
+					if strings.Contains(val, ":") {
+						for _, part := range strings.Split(val, ":") {
+							part = strings.Trim(part, "\"'")
+							if part != "" {
+								candidates = append(candidates, part)
+							}
+						}
+					}
 				}
 			}
 			for _, c := range candidates {

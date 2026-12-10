@@ -19,10 +19,15 @@ const defaultAPIBaseURL = "https://api.github.com"
 
 var breakingKeywords = []string{
 	"breaking change",
+	"breaking changes",
 	"breaking:",
 	"incompatible",
 	"migration required",
+	"migration guide",
+	"upgrade guide",
 	"removed support",
+	"removed in",
+	"deprecated and removed",
 }
 
 var flavorSuffixRe = regexp.MustCompile(`(?i)(?:-\d+(?:\.\d+)*-(?:alpine|bookworm|bullseye|buster|trixie|jammy|noble|focal|debian|ubuntu|slim)|-(?:alpine(?:\d+(?:\.\d+)*)?|bookworm|bullseye|buster|trixie|jammy|noble|focal|debian|ubuntu|slim|ubi\d*|fips))$`)
@@ -111,6 +116,9 @@ func (s *Scanner) Scan(ctx context.Context, oldSnap, newSnap *diff.ImageSnapshot
 	}
 
 	matched := selectRelease(rels, newSnap.Tag)
+	if matched == nil {
+		matched = s.fetchReleaseByTag(ctx, ownerRepo, newSnap.Tag)
+	}
 	if matched == nil || strings.TrimSpace(matched.Body) == "" {
 		return nil
 	}
@@ -151,6 +159,21 @@ func (s *Scanner) Scan(ctx context.Context, oldSnap, newSnap *diff.ImageSnapshot
 		for _, target := range mountTargets {
 			if containsPathToken(matched.Body, target) {
 				mentioned = append(mentioned, "mount `"+target+"`")
+			}
+		}
+
+		cmdFlagSeen := make(map[string]bool)
+		var cmdFlags []string
+		for _, tok := range extractCommandFlagIdentifiers(spec.CommandArgs) {
+			if !cmdFlagSeen[tok] {
+				cmdFlagSeen[tok] = true
+				cmdFlags = append(cmdFlags, tok)
+			}
+		}
+		sort.Strings(cmdFlags)
+		for _, flag := range cmdFlags {
+			if containsIdentifier(matched.Body, flag) {
+				mentioned = append(mentioned, "command flag `"+flag+"`")
 			}
 		}
 	}
@@ -200,6 +223,80 @@ func (s *Scanner) Scan(ctx context.Context, oldSnap, newSnap *diff.ImageSnapshot
 			DocsURL:  diff.DocsURLFor("RELEASE_NOTES_ADVISORY"),
 		},
 	}
+}
+
+func (s *Scanner) fetchReleaseByTag(ctx context.Context, ownerRepo, rawTag string) *ghRelease {
+	norm := normalizeTag(rawTag)
+	if norm == "" || norm == "latest" {
+		return nil
+	}
+	candidates := []string{"v" + norm, norm}
+	if strings.HasPrefix(rawTag, "v") || strings.HasPrefix(rawTag, "V") {
+		candidates = []string{rawTag, "v" + norm, norm}
+	}
+	seen := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		if cand == "" || seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		reqURL := fmt.Sprintf("%s/repos/%s/releases/tags/%s", s.baseURL, ownerRepo, cand)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "dockflight")
+		if s.token != "" {
+			req.Header.Set("Authorization", "Bearer "+s.token)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			continue
+		}
+		var rel ghRelease
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel)
+		resp.Body.Close()
+		if decErr == nil && !rel.Draft && (!rel.Prerelease || isPrereleaseTag(rawTag)) && strings.TrimSpace(rel.Body) != "" {
+			return &rel
+		}
+	}
+	return nil
+}
+
+// extractCommandFlagIdentifiers extracts flag/option names (never values) from Compose command args.
+// For example, "--providers.docker.swarmMode=true" yields "providers.docker.swarmMode" and "swarmMode".
+func extractCommandFlagIdentifiers(args []string) []string {
+	var out []string
+	for _, a := range args {
+		tok := strings.TrimSpace(a)
+		if !strings.HasPrefix(tok, "--") {
+			continue
+		}
+		flagName := strings.TrimPrefix(tok, "--")
+		if namePart, _, ok := strings.Cut(flagName, "="); ok {
+			flagName = namePart
+		}
+		flagName = strings.TrimSpace(flagName)
+		if len(flagName) < 5 {
+			continue
+		}
+		out = append(out, flagName)
+		if dotIdx := strings.LastIndexByte(flagName, '.'); dotIdx != -1 {
+			leaf := flagName[dotIdx+1:]
+			if len(leaf) >= 5 {
+				out = append(out, leaf)
+			}
+		}
+	}
+	return out
 }
 
 func selectRelease(rels []ghRelease, rawTag string) *ghRelease {

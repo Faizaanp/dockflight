@@ -26,7 +26,7 @@ func renderTable(w io.Writer, report diff.Report, color bool) error {
 		if composePath == "" {
 			composePath = "compose.yaml"
 		}
-		fmt.Fprintf(&b, "\nScanning %s (%d targeted service(s), platform: %s)...\n\n",
+		fmt.Fprintf(&b, "\nScanning %s (%d service(s), platform: %s)...\n\n",
 			sanitizeLine(composePath), len(report.Services), sanitizeLine(report.Platform))
 	} else {
 		fmt.Fprintf(&b, "\nDiffing OCI image contracts (platform: %s)...\n\n", sanitizeLine(report.Platform))

@@ -18,13 +18,17 @@ inputs:
     required: false
     default: "false"
   comment-on-pr:
-    description: "Post/update a sticky PR comment when running on pull_request or pull_request_target"
+    description: "Post/update a sticky PR comment when running on pull_request"
     required: false
     default: "true"
   no-releases:
     description: "Skip advisory GitHub release-notes lookup (RELEASE_NOTES_ADVISORY)"
     required: false
     default: "false"
+  timeout:
+    description: "Overall dockflight command timeout (e.g. 60s, 2m; 0 disables)"
+    required: false
+    default: "60s"
   github-token:
     description: "GitHub token for release-notes lookup and sticky PR comments"
     required: false
@@ -72,6 +76,7 @@ runs:
         INPUT_PLATFORM: ${{ inputs.platform }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_NO_RELEASES: ${{ inputs.no-releases }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
         BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       run: |
         if [ -z "${BASE_SHA}" ] || [ "${BASE_SHA}" = "0000000000000000000000000000000000000000" ]; then
@@ -93,6 +98,9 @@ runs:
         fi
         if [ "${INPUT_NO_RELEASES}" = "true" ]; then
           ARGS+=("--no-releases")
+        fi
+        if [ -n "${INPUT_TIMEOUT}" ]; then
+          ARGS+=("--timeout" "${INPUT_TIMEOUT}")
         fi
         "${RUNNER_TEMP}/dockflight" "${ARGS[@]}" > "${RUNNER_TEMP}/dockflight-report.md" 2> "${RUNNER_TEMP}/dockflight-stderr.log"
         EXIT_CODE=$?
@@ -126,7 +134,7 @@ runs:
         exit 0
 
     - name: Upsert sticky PR comment
-      if: (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && inputs.comment-on-pr == 'true' && steps.run_check.outputs.exit_code != '3' && steps.run_check.outputs.has_report == 'true'
+      if: github.event_name == 'pull_request' && inputs.comment-on-pr == 'true' && steps.run_check.outputs.exit_code != '3' && steps.run_check.outputs.has_report == 'true'
       continue-on-error: true
       uses: actions/github-script@v7
       with:

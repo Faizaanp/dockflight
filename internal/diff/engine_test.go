@@ -586,3 +586,122 @@ func TestEngineAuditRegressions(t *testing.T) {
 		t.Fatalf("expected INFO VOLUME_PATH_CHANGED for PGDATA-pinned upgrade, got %+v", fPinned)
 	}
 }
+
+func TestAuditHardeningRegressions(t *testing.T) {
+	// 1. Build-marker env ignore list suppresses systematic FPs while keeping DATABASE_URL / REDIS_URL
+	for _, k := range []string{
+		"REDIS_DOWNLOAD_SHA", "MYSQL_MAJOR", "MONGO_MAJOR", "DOCKER_PG_LLVM_DEPS",
+		"IMMICH_BUILD", "IMMICH_BUILD_IMAGE", "IMMICH_BUILD_IMAGE_URL",
+		"IMMICH_SOURCE_COMMIT", "IMMICH_SOURCE_REF", "IMMICH_SOURCE_URL",
+		"SOURCE_COMMIT", "SOURCE_REF",
+	} {
+		if !isIgnoredEnvKey(k) {
+			t.Fatalf("expected build-marker env %q to be ignored", k)
+		}
+	}
+	if isIgnoredEnvKey("DATABASE_URL") || isIgnoredEnvKey("REDIS_URL") {
+		t.Fatal("DATABASE_URL / REDIS_URL must NOT be ignored")
+	}
+
+	// 2. Overlapping-mount order independence (most-specific mount wins)
+	mountsA := []MountSpec{{Target: "/var/lib/postgresql", Type: "volume"}, {Target: "/var/lib/postgresql/data", Type: "bind"}}
+	mountsB := []MountSpec{{Target: "/var/lib/postgresql/data", Type: "bind"}, {Target: "/var/lib/postgresql", Type: "volume"}}
+	mA, okA := matchingMount("/var/lib/postgresql/data/pg", mountsA)
+	mB, okB := matchingMount("/var/lib/postgresql/data/pg", mountsB)
+	if !okA || !okB || mA.Target != "/var/lib/postgresql/data" || mB.Target != "/var/lib/postgresql/data" {
+		t.Fatalf("expected most-specific mount /var/lib/postgresql/data regardless of order, got A=%+v B=%+v", mA, mB)
+	}
+
+	// 3. Redis VOLUME downgrade gate: stays INFO when unrelated volume added; stays HIGH if WORKDIR != removed volume
+	rOld := baseSnap("redis:7", "library/redis", "7")
+	rOld.Volumes["/data"] = true
+	rOld.WorkingDir = "/data"
+	rNew := baseSnap("redis:8", "library/redis", "8")
+	rNew.Volumes["/tmp-extra"] = true // unrelated added volume
+	rNew.WorkingDir = "/data/"        // trailing slash normalized
+	fRedis := Evaluate(rOld, rNew, &ServiceSpec{
+		Name:   "cache",
+		Mounts: []MountSpec{{Target: "/data", Type: "volume"}},
+	})
+	if !hasRule(fRedis, "VOLUME_PATH_CHANGED", SeverityInfo) || hasRule(fRedis, "VOLUME_PATH_CHANGED", SeverityHigh) {
+		t.Fatalf("expected INFO (not HIGH) for removed /data when WORKDIR=/data/ even with unrelated added volume, got %+v", fRedis)
+	}
+	// If mount is "/" and WORKDIR is "/app" (not removed volume "/var/lib/data"), must remain HIGH
+	wOld := baseSnap("app:1", "org/app", "1")
+	wOld.Volumes["/var/lib/data"] = true
+	wNew := baseSnap("app:2", "org/app", "2")
+	wNew.WorkingDir = "/app"
+	fWrongWD := Evaluate(wOld, wNew, &ServiceSpec{
+		Name:   "app",
+		Mounts: []MountSpec{{Target: "/", Type: "volume"}},
+	})
+	if !hasRule(fWrongWD, "VOLUME_PATH_CHANGED", SeverityHigh) {
+		t.Fatalf("expected HIGH when WORKDIR /app != removed volume /var/lib/data under mount /, got %+v", fWrongWD)
+	}
+
+	// 4. Ephemeral (no-mount) stateful DB major bump emits INFO, not HIGH
+	vOld := baseSnap("valkey:8", "library/valkey", "8")
+	vNew := baseSnap("valkey:9", "library/valkey", "9")
+	fEph := Evaluate(vOld, vNew, &ServiceSpec{Name: "cache"})
+	if !hasRule(fEph, "MAJOR_VERSION_BUMP", SeverityInfo) || hasRule(fEph, "MAJOR_VERSION_BUMP", SeverityHigh) {
+		t.Fatalf("expected INFO (not HIGH) for unmounted ephemeral valkey 8->9, got %+v", fEph)
+	}
+
+	// 5. Floating tag stateful DB major bump (mariadb:lts -> mariadb:12.0) detected via MARIADB_VERSION env
+	mOld := baseSnap("mariadb:lts", "library/mariadb", "lts")
+	mOld.Env["MARIADB_VERSION"] = "1:11.4.5+maria~ubu2404"
+	mNew := baseSnap("mariadb:12.0", "library/mariadb", "12.0")
+	mNew.Env["MARIADB_VERSION"] = "1:12.0.1+maria~ubu2404"
+	fMaria := Evaluate(mOld, mNew, &ServiceSpec{
+		Name:   "db",
+		Mounts: []MountSpec{{Target: "/var/lib/mysql", Type: "volume"}},
+	})
+	if !hasRule(fMaria, "MAJOR_VERSION_BUMP", SeverityHigh) {
+		t.Fatalf("expected HIGH MAJOR_VERSION_BUMP for mounted mariadb:lts (11.x) -> 12.0, got %+v", fMaria)
+	}
+
+	// 6. Fast-path equal digest still emits UNPINNED_TAG for :latest
+	latA := baseSnap("nginx:latest", "library/nginx", "latest")
+	latA.HasExplicitTag = true
+	latB := baseSnap("nginx:latest", "library/nginx", "latest")
+	latB.HasExplicitTag = true
+	fLat := Evaluate(latA, latB, &ServiceSpec{Name: "web"})
+	if !hasRule(fLat, "UNPINNED_TAG", SeverityInfo) {
+		t.Fatalf("expected UNPINNED_TAG on equal-digest :latest, got %+v", fLat)
+	}
+
+	// 7. Cross-registry repo change emits IMAGE_REPO_CHANGED
+	regA := baseSnap("docker.io/library/redis:7", "library/redis", "7")
+	regA.Registry = "index.docker.io"
+	regB := baseSnap("ghcr.io/library/redis:7", "library/redis", "7")
+	regB.Registry = "ghcr.io"
+	regB.IndexDigest = "sha256:other-i"
+	regB.ManifestDigest = "sha256:other-m"
+	fReg := Evaluate(regA, regB, &ServiceSpec{Name: "cache"})
+	if !hasRule(fReg, "IMAGE_REPO_CHANGED", SeverityMedium) {
+		t.Fatalf("expected IMAGE_REPO_CHANGED on cross-registry move, got %+v", fReg)
+	}
+
+	// 8. Multi-part CalVer (24.04.1), normWorkdir trailing slash, normUser("0:root"), normSignal, shell metachars
+	if _, ok := parseStrictMajorForRepo("library/ubuntu", "24.04.1"); ok {
+		t.Fatal("expected 24.04.1 to be rejected as multi-part CalVer")
+	}
+	if normWorkdir("/app/") != "/app" {
+		t.Fatalf("normWorkdir(\"/app/\") = %q, want \"/app\"", normWorkdir("/app/"))
+	}
+	if normUser("0:root") != "0" || normUser("root:0") != "0" {
+		t.Fatalf("expected 0:root and root:0 to normalize to 0")
+	}
+	if normSignal("6") != "SIGABRT" || normSignal("28") != "SIGWINCH" || normSignal("13") != "SIGPIPE" {
+		t.Fatalf("expected expanded signal table normalization")
+	}
+	if !commandReferencesPath([]string{"sh", "-c", "echo hi;PATH=/opt/java/17/bin:$PATH|cat"}, "/opt/java/17") {
+		t.Fatal("expected commandReferencesPath to match ;, |, and PATH=...:$PATH forms")
+	}
+	if !commandReferencesPath([]string{"sh", "-c", "echo $(/opt/java/17/bin/java -version)"}, "/opt/java/17") {
+		t.Fatal("expected commandReferencesPath to match $(...) form")
+	}
+	if !commandHasRelativePath([]string{"sh", "-c", "echo ok;./start.sh|tee log"}) {
+		t.Fatal("expected commandHasRelativePath to match ; and | shell forms")
+	}
+}

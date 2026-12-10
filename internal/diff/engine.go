@@ -11,11 +11,22 @@ func Evaluate(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []Finding {
 		return findings
 	}
 
-	// Fast-path: identical immutable digest on supported platform returns zero findings immediately.
-	if oldSnap.IndexDigest != "" && oldSnap.IndexDigest == newSnap.IndexDigest {
-		return nil
-	}
-	if oldSnap.ManifestDigest != "" && oldSnap.ManifestDigest == newSnap.ManifestDigest {
+	// Fast-path: identical immutable digest on supported platform skips contract diff,
+	// while still surfacing UNPINNED_TAG (INFO) if either reference is unpinned.
+	sameDigest := (oldSnap.IndexDigest != "" && oldSnap.IndexDigest == newSnap.IndexDigest) ||
+		(oldSnap.ManifestDigest != "" && oldSnap.ManifestDigest == newSnap.ManifestDigest)
+	if sameDigest {
+		if isUnpinned(oldSnap) || isUnpinned(newSnap) {
+			svc := ""
+			if spec != nil {
+				svc = spec.Name
+			}
+			return []Finding{makeFinding("UNPINNED_TAG", SeverityInfo, svc, oldSnap, newSnap,
+				"Unpinned image tag",
+				[]string{"Current or target reference uses `:latest` or omits an explicit tag/digest"},
+				"", "Unpinned tag; results reflect remote registry state at time of run.",
+				"Pin explicit version tags (or run `dockflight lock`) for reproducible checks.")}
+		}
 		return nil
 	}
 

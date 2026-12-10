@@ -549,3 +549,45 @@ func TestScanReleaseMatchingAndBoundaries(t *testing.T) {
 		t.Fatalf("unmatched tag v2.11.11 must return nil, got %+v", unmatched)
 	}
 }
+
+func TestScanTagFallbackAndCommandFlagMatching(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/traefik/traefik/releases":
+			// Simulate v3.0.0 aged out of the 100 most recent releases
+			_ = json.NewEncoder(w).Encode([]ghRelease{
+				{TagName: "v3.9.0", HTMLURL: "https://github.com/traefik/traefik/releases/tag/v3.9.0", Body: "patch release"},
+			})
+		case "/repos/traefik/traefik/releases/tags/v3.0.0":
+			_ = json.NewEncoder(w).Encode(ghRelease{
+				TagName: "v3.0.0",
+				HTMLURL: "https://github.com/traefik/traefik/releases/tag/v3.0.0",
+				Body:    "Please follow the migration guide: providers.docker.swarmMode was replaced by the swarm provider.",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sc := NewScanner(ScannerOptions{APIBaseURL: srv.URL, Timeout: 2 * time.Second})
+	findings := sc.Scan(context.Background(),
+		&diff.ImageSnapshot{Ref: "traefik:v2.11", Repository: "library/traefik", Tag: "v2.11"},
+		&diff.ImageSnapshot{Ref: "traefik:v3.0.0", Repository: "library/traefik", Tag: "v3.0.0"},
+		&diff.ServiceSpec{
+			Name:        "proxy",
+			CommandArgs: []string{"--providers.docker.swarmMode=true"},
+		},
+	)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 advisory finding via tag fallback, got %+v", findings)
+	}
+	if findings[0].Severity != diff.SeverityMedium {
+		t.Fatalf("expected MEDIUM severity when migration guide + command flag match, got %s (%+v)", findings[0].Severity, findings[0])
+	}
+	joined := strings.Join(findings[0].Evidence, "\n")
+	if !strings.Contains(joined, "swarmMode") {
+		t.Fatalf("expected swarmMode command flag in evidence, got %q", joined)
+	}
+}

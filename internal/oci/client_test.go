@@ -347,4 +347,10 @@ func TestClientActionableRegistryErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "429") {
 		t.Fatalf("expected RawConfigFile 429 error wrapped with FormatRegistryError, got: %v", err)
 	}
+
+	// 5. http:// scheme ref returns clean actionable hint (no dead-end Go API hint)
+	_, err = client.FetchSnapshot(context.Background(), "http://registry.example.com/app:1.0")
+	if err == nil || !strings.Contains(err.Error(), "omit the http://") || strings.Contains(err.Error(), "name.Insecure") {
+		t.Fatalf("expected clean scheme error for http:// ref, got: %v", err)
+	}
 }

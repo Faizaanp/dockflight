@@ -51,7 +51,7 @@ dockflight check --target db=:18 --target cache=:8-alpine
 Example output catching the Postgres 17 → 18 `PGDATA` mount collision:
 
 ```text
-Scanning compose.yaml (1 targeted service(s), platform: linux/amd64)...
+Scanning compose.yaml (1 service(s), platform: linux/amd64)...
 
   SERVICE  CURRENT               TARGET                STATUS
   db       postgres:17 (remote)  postgres:18 (remote)  ✗ 1 CRITICAL, 1 HIGH
@@ -128,14 +128,15 @@ jobs:
 - Handles shallow clones (`actions/checkout@v4` default) automatically by fetching the PR base SHA.
 - Evaluates against the **new** Compose file, so PRs that fix mounts/env overrides alongside the image bump clear `CRITICAL` collisions.
 - Degrades gracefully on read-only fork or Dependabot tokens if `pull-requests: write` is unavailable.
-- **Inputs:** `file` (auto-discovered by default), `platform` (`linux/amd64`), `strict` (`false`), `comment-on-pr` (`true`), `no-releases` (`false`), `github-token` (`${{ github.token }}`).
+- **Inputs:** `file` (auto-discovered by default), `platform` (`linux/amd64`), `strict` (`false`), `comment-on-pr` (`true`), `no-releases` (`false`), `timeout` (`60s`), `github-token` (`${{ github.token }}`).
+- **Outputs:** `exit-code` (`0`, `1`, `2`, or `3`), `has-report` (`true` or `false`).
 
 ---
 
 ## How It Works
 
 - **No layer pulls & no Docker daemon:** Talks directly to OCI registries (Docker Hub, GHCR, Quay, private registries via your existing `docker login` credentials) and downloads only the manifest and config JSON (~5 KB per image).
-- **Rate-limit friendly:** Uses `HEAD` manifest lookups first (which do not consume Docker Hub pull quota) and caches immutable digest-to-config mappings locally. Tag-to-digest mappings are never cached across runs.
+- **Rate-limit friendly:** Uses `HEAD` manifest lookups first (which do not consume Docker Hub pull quota) and caches immutable digest-to-config mappings locally. Tag-to-digest mappings are never cached across runs. Table output tags each ref with its metadata source: `(remote)`, `(cache)`, or `(daemon)`.
 - **Secret-safe by design:** Reads `.env` and `env_file:` only for Compose interpolation and variable *names*. Environment values are discarded immediately and never stored in memory, printed in reports, or sent to external APIs.
 - **Cross-platform:** Runs on Linux, macOS, and Windows while always targeting `linux/<arch>` container images by default (override with `--platform`).
 
