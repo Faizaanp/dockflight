@@ -7,19 +7,25 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/faizaanp/dockflight/internal/diff"
 )
+
+// MaxCacheFilesPerBucket bounds cache directory growth so shared/CI caches stay bounded.
+const MaxCacheFilesPerBucket = 2000
 
 // CachedIndexResolution stores the immutable platform resolution for an index/manifest digest.
 type CachedIndexResolution struct {
 	IsMultiArch       bool                `json:"is_multi_arch"`
 	ManifestDigest    string              `json:"manifest_digest"`
+	ConfigDigest      string              `json:"config_digest,omitempty"`
 	PlatformSupported bool                `json:"platform_supported"`
 	Available         []diff.PlatformSpec `json:"available"`
 }
 
-// DiskCache caches immutable content-addressed OCI index resolutions and image config JSONs.
+// DiskCache caches immutable content-addressed OCI manifests and image config JSONs.
 // Tag -> digest mappings are never cached on disk across invocations.
 type DiskCache struct {
 	dir      string
@@ -43,6 +49,18 @@ func cacheKey(parts ...string) string {
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func matchesSHA256(expectedDigest string, data []byte) bool {
+	if !strings.HasPrefix(expectedDigest, "sha256:") {
+		return false
+	}
+	wantHex := strings.TrimPrefix(expectedDigest, "sha256:")
+	if len(wantHex) != 64 {
+		return false
+	}
+	sum := sha256.Sum256(data)
+	return strings.EqualFold(hex.EncodeToString(sum[:]), wantHex)
 }
 
 func atomicWriteFile(dst string, data []byte) error {
@@ -72,7 +90,72 @@ func atomicWriteFile(dst string, data []byte) error {
 		}
 		return err
 	}
+	pruneBucketIfNeeded(dir)
 	return nil
+}
+
+func pruneBucketIfNeeded(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= MaxCacheFilesPerBucket {
+		return
+	}
+	type fileAge struct {
+		path string
+		mod  int64
+	}
+	files := make([]fileAge, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".tmp-") {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			files = append(files, fileAge{
+				path: filepath.Join(dir, e.Name()),
+				mod:  info.ModTime().UnixNano(),
+			})
+		}
+	}
+	if len(files) <= MaxCacheFilesPerBucket {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].mod < files[j].mod
+	})
+	// Evict oldest 10% to amortize directory scans.
+	evict := len(files) - (MaxCacheFilesPerBucket * 9 / 10)
+	for i := 0; i < evict && i < len(files); i++ {
+		_ = os.Remove(files[i].path)
+	}
+}
+
+// GetVerifiedBlob reads a content-addressed blob from bucket and cryptographically
+// verifies its SHA-256 digest against expectedDigest. If the bytes do not match,
+// the tampered/corrupted file is removed and (nil, false) is returned.
+func (c *DiskCache) GetVerifiedBlob(bucket, expectedDigest string) ([]byte, bool) {
+	if c.disabled || bucket == "" || !strings.HasPrefix(expectedDigest, "sha256:") {
+		return nil, false
+	}
+	p := filepath.Join(c.dir, bucket, cacheKey(expectedDigest)+".json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, false
+	}
+	if !matchesSHA256(expectedDigest, b) {
+		_ = os.Remove(p)
+		return nil, false
+	}
+	return b, true
+}
+
+// PutVerifiedBlob atomically writes a content-addressed blob only if its bytes match expectedDigest.
+func (c *DiskCache) PutVerifiedBlob(bucket, expectedDigest string, data []byte) error {
+	if c.disabled || bucket == "" || !strings.HasPrefix(expectedDigest, "sha256:") {
+		return nil
+	}
+	if !matchesSHA256(expectedDigest, data) {
+		return nil
+	}
+	return atomicWriteFile(filepath.Join(c.dir, bucket, cacheKey(expectedDigest)+".json"), data)
 }
 
 // GetIndex looks up a cached index resolution by root index digest and target platform.
@@ -103,22 +186,29 @@ func (c *DiskCache) PutIndex(indexDigest string, p diff.PlatformSpec, res Cached
 	return atomicWriteFile(filepath.Join(c.dir, "index", cacheKey(indexDigest, p.OS, p.Arch, p.Variant)+".json"), b)
 }
 
-// GetConfig looks up raw OCI ConfigFile JSON bytes by platform manifest digest.
-func (c *DiskCache) GetConfig(manifestDigest string) ([]byte, bool) {
-	if c.disabled || manifestDigest == "" {
+// GetConfig looks up raw OCI ConfigFile JSON bytes by config digest, verifying SHA-256 when digest is a 64-hex sha256.
+func (c *DiskCache) GetConfig(digest string) ([]byte, bool) {
+	if c.disabled || digest == "" {
 		return nil, false
 	}
-	b, err := os.ReadFile(filepath.Join(c.dir, "config", cacheKey(manifestDigest)+".json"))
+	p := filepath.Join(c.dir, "config", cacheKey(digest)+".json")
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return nil, false
+	}
+	if strings.HasPrefix(digest, "sha256:") && len(strings.TrimPrefix(digest, "sha256:")) == 64 {
+		if !matchesSHA256(digest, b) {
+			_ = os.Remove(p)
+			return nil, false
+		}
 	}
 	return b, true
 }
 
-// PutConfig atomically persists raw OCI ConfigFile JSON bytes under its manifest digest.
-func (c *DiskCache) PutConfig(manifestDigest string, rawJSON []byte) error {
-	if c.disabled || manifestDigest == "" {
+// PutConfig atomically persists raw OCI ConfigFile JSON bytes under its digest.
+func (c *DiskCache) PutConfig(digest string, rawJSON []byte) error {
+	if c.disabled || digest == "" {
 		return nil
 	}
-	return atomicWriteFile(filepath.Join(c.dir, "config", cacheKey(manifestDigest)+".json"), rawJSON)
+	return atomicWriteFile(filepath.Join(c.dir, "config", cacheKey(digest)+".json"), rawJSON)
 }

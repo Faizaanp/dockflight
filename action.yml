@@ -9,16 +9,28 @@ inputs:
     description: "Compose file path (optional; auto-discovers compose.yaml / docker-compose.yml)"
     required: false
     default: ""
+  recursive:
+    description: "Recursively scan a directory of Compose stacks (mutually exclusive with file)"
+    required: false
+    default: ""
   platform:
     description: "Target container platform (e.g. linux/amd64, linux/arm64)"
     required: false
     default: "linux/amd64"
+  format:
+    description: "Output format: markdown, sarif, json, or table"
+    required: false
+    default: "markdown"
   strict:
     description: "Fail check (exit 1) on MEDIUM findings"
     required: false
     default: "false"
+  allow-ignore-critical:
+    description: "Allow .dockflight.yml (from base ref) to suppress CRITICAL findings"
+    required: false
+    default: "false"
   comment-on-pr:
-    description: "Post/update a sticky PR comment when running on pull_request"
+    description: "Post/update a sticky PR comment when running on pull_request (markdown format only)"
     required: false
     default: "true"
   no-releases:
@@ -39,8 +51,11 @@ outputs:
     description: "Deterministic dockflight exit code (0, 1, 2, or 3)"
     value: ${{ steps.run_check.outputs.exit_code }}
   has-report:
-    description: "Whether dockflight produced a Markdown report"
+    description: "Whether dockflight produced a report"
     value: ${{ steps.run_check.outputs.has_report }}
+  report-file:
+    description: "Path to the generated report file (e.g. for github/codeql-action/upload-sarif when format=sarif)"
+    value: ${{ steps.run_check.outputs.report_file }}
 
 runs:
   using: "composite"
@@ -73,28 +88,47 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         INPUT_FILE: ${{ inputs.file }}
+        INPUT_RECURSIVE: ${{ inputs.recursive }}
         INPUT_PLATFORM: ${{ inputs.platform }}
+        INPUT_FORMAT: ${{ inputs.format }}
         INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_ALLOW_IGNORE_CRITICAL: ${{ inputs.allow-ignore-critical }}
         INPUT_NO_RELEASES: ${{ inputs.no-releases }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
         BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       run: |
+        # Zero-SHA (new branch push / initial commit) has no base commit to diff; skip cleanly with exit 0.
         if [ -z "${BASE_SHA}" ] || [ "${BASE_SHA}" = "0000000000000000000000000000000000000000" ]; then
           echo "::notice title=dockflight::No base commit SHA available for this event (${GITHUB_EVENT_NAME}); skipping check."
           {
             echo "has_report=false"
             echo "exit_code=0"
+            echo "report_file="
           } >> "${GITHUB_OUTPUT}"
           exit 0
         fi
 
+        FMT="${INPUT_FORMAT:-markdown}"
+        REPORT_EXT="md"
+        case "${FMT}" in
+          sarif) REPORT_EXT="sarif" ;;
+          json)  REPORT_EXT="json" ;;
+          table) REPORT_EXT="txt" ;;
+        esac
+        REPORT_PATH="${RUNNER_TEMP}/dockflight-report.${REPORT_EXT}"
+
         set +e
-        ARGS=("check" "--git-base" "${BASE_SHA}" "--platform" "${INPUT_PLATFORM}" "--format" "markdown")
-        if [ -n "${INPUT_FILE}" ]; then
+        ARGS=("check" "--git-base" "${BASE_SHA}" "--platform" "${INPUT_PLATFORM}" "--format" "${FMT}")
+        if [ -n "${INPUT_RECURSIVE}" ]; then
+          ARGS+=("--recursive" "${INPUT_RECURSIVE}")
+        elif [ -n "${INPUT_FILE}" ]; then
           ARGS+=("-f" "${INPUT_FILE}")
         fi
         if [ "${INPUT_STRICT}" = "true" ]; then
           ARGS+=("--strict")
+        fi
+        if [ "${INPUT_ALLOW_IGNORE_CRITICAL}" = "true" ]; then
+          ARGS+=("--allow-ignore-critical")
         fi
         if [ "${INPUT_NO_RELEASES}" = "true" ]; then
           ARGS+=("--no-releases")
@@ -102,48 +136,52 @@ runs:
         if [ -n "${INPUT_TIMEOUT}" ]; then
           ARGS+=("--timeout" "${INPUT_TIMEOUT}")
         fi
-        "${RUNNER_TEMP}/dockflight" "${ARGS[@]}" > "${RUNNER_TEMP}/dockflight-report.md" 2> "${RUNNER_TEMP}/dockflight-stderr.log"
+        "${RUNNER_TEMP}/dockflight" "${ARGS[@]}" > "${REPORT_PATH}" 2> "${RUNNER_TEMP}/dockflight-stderr.log"
         EXIT_CODE=$?
 
-        if [ "${EXIT_CODE}" -eq 3 ] || [ ! -s "${RUNNER_TEMP}/dockflight-report.md" ]; then
+        if [ "${EXIT_CODE}" -eq 3 ] || [ ! -s "${REPORT_PATH}" ]; then
           if [ -s "${RUNNER_TEMP}/dockflight-stderr.log" ]; then
             cat "${RUNNER_TEMP}/dockflight-stderr.log" >&2
           fi
           {
             echo "has_report=false"
             echo "exit_code=${EXIT_CODE}"
+            echo "report_file="
           } >> "${GITHUB_OUTPUT}"
           exit 0
         fi
 
-        {
-          echo ""
-          echo '<sub>Checked by <a href="https://github.com/faizaanp/dockflight">dockflight</a></sub>'
-        } >> "${RUNNER_TEMP}/dockflight-report.md"
-        cat "${RUNNER_TEMP}/dockflight-report.md"
-        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          cat "${RUNNER_TEMP}/dockflight-report.md" >> "${GITHUB_STEP_SUMMARY}"
+        if [ "${FMT}" = "markdown" ]; then
+          {
+            echo ""
+            echo '<sub>Checked by <a href="https://github.com/faizaanp/dockflight">dockflight</a></sub>'
+          } >> "${REPORT_PATH}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "${REPORT_PATH}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
         fi
+        cat "${REPORT_PATH}"
         if [ -s "${RUNNER_TEMP}/dockflight-stderr.log" ]; then
           cat "${RUNNER_TEMP}/dockflight-stderr.log" >&2
         fi
         {
           echo "has_report=true"
           echo "exit_code=${EXIT_CODE}"
+          echo "report_file=${REPORT_PATH}"
         } >> "${GITHUB_OUTPUT}"
         exit 0
 
     - name: Upsert sticky PR comment
-      if: github.event_name == 'pull_request' && inputs.comment-on-pr == 'true' && steps.run_check.outputs.exit_code != '3' && steps.run_check.outputs.has_report == 'true'
+      if: github.event_name == 'pull_request' && inputs.comment-on-pr == 'true' && inputs.format == 'markdown' && steps.run_check.outputs.exit_code != '3' && steps.run_check.outputs.has_report == 'true'
       continue-on-error: true
       uses: actions/github-script@v7
       with:
         github-token: ${{ inputs.github-token }}
         script: |
           const fs = require('fs');
-          const path = require('path');
           const marker = '<!-- dockflight-sticky-comment -->';
-          const report = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'dockflight-report.md'), 'utf8');
+          const reportPath = process.env.REPORT_FILE;
+          const report = fs.readFileSync(reportPath, 'utf8');
           const body = `${marker}\n${report}`;
           const { owner, repo } = context.repo;
           const issue_number = context.issue.number;
@@ -162,6 +200,8 @@ runs:
             }
             throw err;
           }
+      env:
+        REPORT_FILE: ${{ steps.run_check.outputs.report_file }}
 
     - name: Enforce dockflight exit code
       shell: bash

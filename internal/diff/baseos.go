@@ -16,9 +16,33 @@ var (
 		"debian", "ubuntu", "bookworm", "trixie", "bullseye", "buster", "jammy", "noble", "focal",
 	}
 	debianTagTokens = []string{
-		"-slim", "-bookworm", "-trixie", "-bullseye", "-buster", "-debian", "-ubuntu", "-jammy", "-noble", "-focal",
+		"slim", "bookworm", "trixie", "bullseye", "buster", "debian", "ubuntu", "jammy", "noble", "focal",
 	}
 )
+
+// hasOSWordToken checks whether raw contains tok as a delimited word token
+// (optionally followed by version digits like "debian12" or "alpine3").
+// Prevents substring false positives such as "notalpine" matching "alpine".
+func hasOSWordToken(raw, tok string) bool {
+	if raw == "" || tok == "" {
+		return false
+	}
+	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	for _, f := range fields {
+		if f == tok {
+			return true
+		}
+		if strings.HasPrefix(f, tok) && len(f) > len(tok) {
+			next := f[len(tok)]
+			if next >= '0' && next <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func classifyBaseOS(snap *ImageSnapshot) string {
 	family, _ := classifyBaseOSWithSource(snap)
@@ -30,27 +54,25 @@ func classifyBaseOSWithSource(snap *ImageSnapshot) (string, string) {
 		return "", ""
 	}
 	rawBase := strings.TrimSpace(snap.Labels["org.opencontainers.image.base.name"])
-	baseLabel := strings.ToLower(rawBase)
 	rawTag := strings.TrimSpace(snap.Tag)
-	tag := strings.ToLower(rawTag)
 	repo := normalizeRepoIdentity(snap)
 
 	// 1. Check distroless first (so gcr.io/distroless/static-debian12 classifies as distroless, not debian/glibc).
-	if strings.Contains(baseLabel, "distroless") {
+	if hasOSWordToken(rawBase, "distroless") {
 		return baseOSDistroless, fmt.Sprintf("label org.opencontainers.image.base.name=%q", rawBase)
 	}
-	if strings.Contains(tag, "distroless") {
+	if hasOSWordToken(rawTag, "distroless") {
 		return baseOSDistroless, fmt.Sprintf("tag %q", rawTag)
 	}
-	if strings.Contains(repo, "distroless") {
+	if hasOSWordToken(repo, "distroless") {
 		return baseOSDistroless, fmt.Sprintf("repository %q", repo)
 	}
 
 	// 2. Check alpine/musl second.
-	if strings.Contains(baseLabel, "alpine") {
+	if hasOSWordToken(rawBase, "alpine") {
 		return baseOSAlpineMusl, fmt.Sprintf("label org.opencontainers.image.base.name=%q", rawBase)
 	}
-	if strings.Contains(tag, "alpine") {
+	if hasOSWordToken(rawTag, "alpine") {
 		return baseOSAlpineMusl, fmt.Sprintf("tag %q", rawTag)
 	}
 	if repo == "library/alpine" || repo == "alpine" {
@@ -59,15 +81,12 @@ func classifyBaseOSWithSource(snap *ImageSnapshot) (string, string) {
 
 	// 3. Check debian/glibc third.
 	for _, tok := range debianBaseLabelTokens {
-		if strings.Contains(baseLabel, tok) {
+		if hasOSWordToken(rawBase, tok) {
 			return baseOSDebianGlibc, fmt.Sprintf("label org.opencontainers.image.base.name=%q", rawBase)
 		}
 	}
-	if tag == "slim" {
-		return baseOSDebianGlibc, fmt.Sprintf("tag %q", rawTag)
-	}
 	for _, tok := range debianTagTokens {
-		if strings.Contains(tag, tok) {
+		if hasOSWordToken(rawTag, tok) {
 			return baseOSDebianGlibc, fmt.Sprintf("tag %q", rawTag)
 		}
 	}
@@ -98,14 +117,16 @@ func evalBaseOSShift(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) (Findin
 
 	svc := ""
 	hasCmd := false
+	hasComposeShellHC := false
 	if spec != nil {
 		svc = spec.Name
 		hasCmd = spec.HasExplicitCommand
+		hasComposeShellHC = spec.HasComposeShellHealthcheck
 	}
-	hasShellHC := usesCmdShellHealthcheck(newSnap)
+	hasImageShellHC := usesCmdShellHealthcheck(newSnap)
 
 	sev := SeverityInfo
-	if hasCmd || hasShellHC {
+	if hasCmd || hasImageShellHC || hasComposeShellHC {
 		sev = SeverityMedium
 	}
 
@@ -113,7 +134,10 @@ func evalBaseOSShift(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) (Findin
 	if hasCmd {
 		collideParts = append(collideParts, "Compose sets explicit `command:`")
 	}
-	if hasShellHC {
+	if hasComposeShellHC {
+		collideParts = append(collideParts, "Compose uses `CMD-SHELL` `healthcheck:`")
+	}
+	if hasImageShellHC {
 		collideParts = append(collideParts, "new image uses `CMD-SHELL` HEALTHCHECK")
 	}
 	collide := strings.Join(collideParts, " and ")

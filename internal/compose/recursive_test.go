@@ -1,10 +1,12 @@
 package compose
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -161,5 +163,79 @@ func TestDiscoverRecursiveComposeFilesEmptyAndErrors(t *testing.T) {
 	filePath := filepath.Join(emptyDir, "notes.txt")
 	if _, err := DiscoverRecursiveComposeFiles(filePath); err == nil {
 		t.Fatalf("expected error when root %q is a file, not a directory", filePath)
+	}
+}
+
+func TestDiscoverRecursiveComposeFilesCaseInsensitiveSkip(t *testing.T) {
+	root := t.TempDir()
+	want := writeStubCompose(t, filepath.Join(root, "app"), "compose.yaml")
+	writeStubCompose(t, filepath.Join(root, "Node_Modules", "pkg"), "compose.yaml")
+	writeStubCompose(t, filepath.Join(root, "VENDOR", "lib"), "compose.yaml")
+
+	got, err := DiscoverRecursiveComposeFiles(root)
+	if err != nil {
+		t.Fatalf("DiscoverRecursiveComposeFiles failed: %v", err)
+	}
+	if !reflect.DeepEqual(got, []string{want}) {
+		t.Fatalf("got %v, want [%s]", got, want)
+	}
+}
+
+func TestLoadSpecsContainmentRejectsEscapes(t *testing.T) {
+	outer := t.TempDir()
+	outsideDir := filepath.Join(outer, "outside")
+	scanRoot := filepath.Join(outer, "stacks")
+	stackDir := filepath.Join(scanRoot, "app")
+	for _, d := range []string{outsideDir, stackDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsideInc := filepath.Join(outsideDir, "inc.yaml")
+	if err := os.WriteFile(outsideInc, []byte("services:\n  ext:\n    image: alpine:3.20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideEnv := filepath.Join(outsideDir, "secret.env")
+	if err := os.WriteFile(outsideEnv, []byte("SECRET=123\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		yaml    string
+		wantSub string
+	}{
+		{
+			name:    "include outside root",
+			yaml:    "include:\n  - ../../outside/inc.yaml\nservices:\n  app:\n    image: alpine:3.20\n",
+			wantSub: "escapes scan root",
+		},
+		{
+			name:    "extends.file outside root",
+			yaml:    "services:\n  app:\n    extends:\n      file: ../../outside/inc.yaml\n      service: ext\n",
+			wantSub: "escapes scan root",
+		},
+		{
+			name:    "env_file outside root",
+			yaml:    "services:\n  app:\n    image: alpine:3.20\n    env_file:\n      - ../../outside/secret.env\n",
+			wantSub: "escapes scan root",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cf := filepath.Join(stackDir, "compose.yaml")
+			if err := os.WriteFile(cf, []byte(tc.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := LoadSpecs(context.Background(), LoadOptions{
+				Files:       []string{cf},
+				WorkingDir:  stackDir,
+				ContainRoot: scanRoot,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected containment error containing %q, got %v", tc.wantSub, err)
+			}
+		})
 	}
 }

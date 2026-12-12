@@ -82,7 +82,7 @@ func evaluateComposeRules(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []
 				if !newSnap.Volumes[oldV] && isWithinMount(oldV, oldMnt.Target) {
 					groupedOldVols[oldV] = true
 					for _, newV := range newVolList {
-						if !oldSnap.Volumes[newV] && (isWithinMount(nv, newV) || isWithinMount(newV, nv)) {
+						if !oldSnap.Volumes[newV] && path.Clean(nv) != "/" && (isWithinMount(nv, newV) || isWithinMount(newV, nv)) {
 							groupedNewVols[newV] = true
 							ev = append(ev, fmt.Sprintf("Declared VOLUME changed: %s -> %s", oldV, newV))
 						}

@@ -12,7 +12,7 @@ func isWithinMount(containerPath, mountTarget string) bool {
 	cleanPath := path.Clean(containerPath)
 	cleanMount := path.Clean(mountTarget)
 	if cleanMount == "/" {
-		return true
+		return strings.HasPrefix(cleanPath, "/")
 	}
 	return cleanPath == cleanMount || strings.HasPrefix(cleanPath, cleanMount+"/")
 }
@@ -68,7 +68,7 @@ var relativeFileExts = []string{
 func splitShellTokens(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool {
 		switch r {
-		case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '`', '<', '>':
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '`', '<', '>', ',':
 			return true
 		default:
 			return false
@@ -135,6 +135,13 @@ func commandReferencesPath(args []string, p string) bool {
 								candidates = append(candidates, part)
 							}
 						}
+					}
+				}
+			} else if strings.Contains(tok, ":") && !strings.Contains(tok, "://") {
+				for _, part := range strings.Split(tok, ":") {
+					part = strings.Trim(part, "\"'")
+					if part != "" {
+						candidates = append(candidates, part)
 					}
 				}
 			}

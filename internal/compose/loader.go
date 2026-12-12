@@ -17,13 +17,15 @@ import (
 	"github.com/compose-spec/compose-go/v2/loader"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/faizaanp/dockflight/internal/diff"
+	"go.yaml.in/yaml/v4"
 )
 
 type LoadOptions struct {
-	Files      []string
-	EnvFile    string
-	WorkingDir string
-	Stderr     io.Writer
+	Files       []string
+	EnvFile     string
+	WorkingDir  string
+	ContainRoot string // If set, refuse include/extends/env_file paths escaping this root directory
+	Stderr      io.Writer
 }
 
 var defaultComposeNames = []string{"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}
@@ -197,6 +199,12 @@ func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceS
 		stderr = io.Discard
 	}
 
+	if strings.TrimSpace(opts.ContainRoot) != "" {
+		if err := validateComposeContainment(opts.ContainRoot, wd, files); err != nil {
+			return nil, "", err
+		}
+	}
+
 	// Step 1: Load raw model without interpolation or env resolution to preserve
 	// literal un-interpolated `command:` tokens (never expanding .env/OS secrets).
 	rawPOpts, err := cli.NewProjectOptions(
@@ -319,6 +327,9 @@ func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceS
 			if !filepath.IsAbs(efPath) {
 				efPath = filepath.Join(wd, efPath)
 			}
+			if strings.TrimSpace(opts.ContainRoot) != "" && !IsPathWithinRoot(opts.ContainRoot, efPath) {
+				return nil, "", fmt.Errorf("service %s env_file %q escapes scan root %q", svcName, ef.Path, opts.ContainRoot)
+			}
 			parsed, efErr := parseEnvKeysOnly(efPath)
 			if efErr != nil {
 				fmt.Fprintf(stderr, "note: service %s env_file %q not found; continuing\n", svcName, ef.Path)
@@ -386,20 +397,163 @@ func LoadSpecs(ctx context.Context, opts LoadOptions) (map[string]*diff.ServiceS
 		}
 		rawCmd := rawCmdBySvc[svcName]
 		hasExplicitCmd := len(rawCmd) > 0 || len(svc.Command) > 0
+		hasComposeShellHC := false
+		if svc.HealthCheck != nil && !svc.HealthCheck.Disable && len(svc.HealthCheck.Test) > 0 {
+			first := strings.TrimSpace(svc.HealthCheck.Test[0])
+			if first == "CMD-SHELL" || (len(svc.HealthCheck.Test) == 1 && first != "NONE" && first != "CMD") {
+				hasComposeShellHC = true
+			}
+		}
 		out[svcName] = &diff.ServiceSpec{
-			Name:                  svcName,
-			ComposeFile:           displayFile,
-			Image:                 svc.Image,
-			Mounts:                mounts,
-			ContainerEnvKeys:      envKeys,
-			MappedContainerPorts:  ports,
-			HasExplicitUser:       strings.TrimSpace(svc.User) != "",
-			HasExplicitEntrypoint: len(svc.Entrypoint) > 0,
-			HasExplicitCommand:    hasExplicitCmd,
-			CommandArgs:           append([]string(nil), rawCmd...),
-			HasExplicitWorkdir:    strings.TrimSpace(svc.WorkingDir) != "",
-			HealthDependents:      healthDeps[svcName],
+			Name:                       svcName,
+			ComposeFile:                displayFile,
+			Image:                      svc.Image,
+			Mounts:                     mounts,
+			ContainerEnvKeys:           envKeys,
+			MappedContainerPorts:       ports,
+			HasExplicitUser:            strings.TrimSpace(svc.User) != "",
+			HasExplicitEntrypoint:      len(svc.Entrypoint) > 0,
+			HasExplicitCommand:         hasExplicitCmd,
+			CommandArgs:                append([]string(nil), rawCmd...),
+			HasExplicitWorkdir:         strings.TrimSpace(svc.WorkingDir) != "",
+			HasComposeShellHealthcheck: hasComposeShellHC,
+			HealthDependents:           healthDeps[svcName],
 		}
 	}
 	return out, displayFile, nil
+}
+
+func validateComposeContainment(containRoot, wd string, files []string) error {
+	visited := make(map[string]bool)
+	var checkFile func(filePath, baseDir string) error
+	checkFile = func(filePath, baseDir string) error {
+		p := filePath
+		if !filepath.IsAbs(p) && baseDir != "" {
+			p = filepath.Join(baseDir, p)
+		}
+		if !IsPathWithinRoot(containRoot, p) {
+			return fmt.Errorf("compose path %q escapes scan root %q", filePath, containRoot)
+		}
+		absP, err := filepath.Abs(p)
+		if err != nil {
+			absP = filepath.Clean(p)
+		}
+		if visited[absP] {
+			return nil
+		}
+		visited[absP] = true
+
+		data, err := os.ReadFile(absP)
+		if err != nil {
+			return nil // Let compose-go report missing/unreadable files normally
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal(data, &doc); err != nil || doc == nil {
+			return nil // Let compose-go report YAML syntax errors normally
+		}
+		fileDir := filepath.Dir(absP)
+
+		// 1. Top-level include:
+		if incRaw, ok := doc["include"]; ok {
+			incPaths, incEnvPaths := extractIncludePaths(incRaw)
+			for _, ip := range incPaths {
+				if err := checkFile(ip, fileDir); err != nil {
+					return fmt.Errorf("include %q: %w", ip, err)
+				}
+			}
+			for _, ep := range incEnvPaths {
+				resolved := ep
+				if !filepath.IsAbs(resolved) {
+					resolved = filepath.Join(fileDir, resolved)
+				}
+				if !IsPathWithinRoot(containRoot, resolved) {
+					return fmt.Errorf("include env_file %q escapes scan root %q", ep, containRoot)
+				}
+			}
+		}
+
+		// 2. Per-service extends.file and env_file:
+		if svcs, ok := doc["services"].(map[string]any); ok {
+			for svcName, rawSvc := range svcs {
+				svcMap, ok := rawSvc.(map[string]any)
+				if !ok {
+					continue
+				}
+				if ext, ok := svcMap["extends"].(map[string]any); ok {
+					if extFile, ok := ext["file"].(string); ok && strings.TrimSpace(extFile) != "" {
+						if err := checkFile(extFile, fileDir); err != nil {
+							return fmt.Errorf("service %s extends.file %q: %w", svcName, extFile, err)
+						}
+					}
+				}
+				if efRaw, ok := svcMap["env_file"]; ok {
+					for _, ep := range extractStringOrPathList(efRaw) {
+						resolved := ep
+						if !filepath.IsAbs(resolved) {
+							resolved = filepath.Join(fileDir, resolved)
+						}
+						if !IsPathWithinRoot(containRoot, resolved) {
+							return fmt.Errorf("service %s env_file %q escapes scan root %q", svcName, ep, containRoot)
+						}
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	for _, f := range files {
+		if err := checkFile(f, wd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func extractIncludePaths(raw any) (composePaths, envPaths []string) {
+	items, ok := raw.([]any)
+	if !ok {
+		return extractStringOrPathList(raw), nil
+	}
+	for _, item := range items {
+		switch v := item.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				composePaths = append(composePaths, s)
+			}
+		case map[string]any:
+			if p, ok := v["path"]; ok {
+				composePaths = append(composePaths, extractStringOrPathList(p)...)
+			}
+			if ef, ok := v["env_file"]; ok {
+				envPaths = append(envPaths, extractStringOrPathList(ef)...)
+			}
+		}
+	}
+	return composePaths, envPaths
+}
+
+func extractStringOrPathList(raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		if s := strings.TrimSpace(v); s != "" {
+			return []string{s}
+		}
+	case []any:
+		var out []string
+		for _, item := range v {
+			switch it := item.(type) {
+			case string:
+				if s := strings.TrimSpace(it); s != "" {
+					out = append(out, s)
+				}
+			case map[string]any:
+				if p, ok := it["path"].(string); ok && strings.TrimSpace(p) != "" {
+					out = append(out, strings.TrimSpace(p))
+				}
+			}
+		}
+		return out
+	}
+	return nil
 }

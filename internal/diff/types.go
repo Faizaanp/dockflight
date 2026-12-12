@@ -125,18 +125,19 @@ type MountSpec struct {
 // ServiceSpec holds the secret-free Compose configuration for one service.
 // CRITICAL: Never add container env values to this struct—keys only!
 type ServiceSpec struct {
-	Name                  string          `json:"name"`
-	ComposeFile           string          `json:"compose_file"` // Display basename/relpath for evidence lines
-	Image                 string          `json:"image"`
-	Mounts                []MountSpec     `json:"mounts"`
-	ContainerEnvKeys      map[string]bool `json:"container_env_keys"`     // Keys from environment: & env_file: ONLY
-	MappedContainerPorts  map[string]bool `json:"mapped_container_ports"` // Normalized "<port>/<proto>", e.g. "80/tcp"
-	HasExplicitUser       bool            `json:"has_explicit_user"`
-	HasExplicitEntrypoint bool            `json:"has_explicit_entrypoint"`
-	HasExplicitCommand    bool            `json:"has_explicit_command"`
-	CommandArgs           []string        `json:"command_args,omitempty"` // Un-interpolated command tokens (never expanded with .env/OS secrets)
-	HasExplicitWorkdir    bool            `json:"has_explicit_workdir"`
-	HealthDependents      []string        `json:"health_dependents,omitempty"` // Services with depends_on condition: service_healthy
+	Name                       string          `json:"name"`
+	ComposeFile                string          `json:"compose_file"` // Display basename/relpath for evidence lines
+	Image                      string          `json:"image"`
+	Mounts                     []MountSpec     `json:"mounts"`
+	ContainerEnvKeys           map[string]bool `json:"container_env_keys"`     // Keys from environment: & env_file: ONLY
+	MappedContainerPorts       map[string]bool `json:"mapped_container_ports"` // Normalized "<port>/<proto>", e.g. "80/tcp"
+	HasExplicitUser            bool            `json:"has_explicit_user"`
+	HasExplicitEntrypoint      bool            `json:"has_explicit_entrypoint"`
+	HasExplicitCommand         bool            `json:"has_explicit_command"`
+	CommandArgs                []string        `json:"command_args,omitempty"` // Un-interpolated command tokens (never expanded with .env/OS secrets)
+	HasExplicitWorkdir         bool            `json:"has_explicit_workdir"`
+	HasComposeShellHealthcheck bool            `json:"has_compose_shell_healthcheck,omitempty"`
+	HealthDependents           []string        `json:"health_dependents,omitempty"` // Services with depends_on condition: service_healthy
 }
 
 // Finding represents one self-explaining contract collision or diff item.
@@ -165,12 +166,44 @@ type ServiceReport struct {
 	Findings    []Finding `json:"findings"`
 }
 
+// SuppressedFinding records a finding suppressed by .dockflight.yml for audit visibility.
+type SuppressedFinding struct {
+	RuleID   string   `json:"rule_id"`
+	Severity Severity `json:"severity"`
+	Service  string   `json:"service,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
+}
+
+// KnownCoreRuleIDs returns the set of all built-in non-KB rule IDs.
+func KnownCoreRuleIDs() map[string]bool {
+	return map[string]bool{
+		"BASE_OS_SHIFT":           true,
+		"CMD_CHANGED":             true,
+		"DATA_PATH_OUTSIDE_MOUNT": true,
+		"ENTRYPOINT_CHANGED":      true,
+		"ENV_DEFAULT_CHANGED":     true,
+		"ENV_DEFAULT_REMOVED":     true,
+		"EXPOSED_PORT_CHANGED":    true,
+		"HEALTHCHECK_CHANGED":     true,
+		"IMAGE_REPO_CHANGED":      true,
+		"MAJOR_VERSION_BUMP":      true,
+		"PLATFORM_DROPPED":        true,
+		"RELEASE_NOTES_ADVISORY":  true,
+		"STOPSIGNAL_CHANGED":      true,
+		"UNPINNED_TAG":            true,
+		"USER_UID_CHANGED":        true,
+		"VOLUME_PATH_CHANGED":     true,
+		"WORKDIR_CHANGED":         true,
+	}
+}
+
 // Report is the top-level structure consumed by all output formatters.
 type Report struct {
-	Mode        string          `json:"mode"`                   // "check" | "diff"
-	ComposePath string          `json:"compose_path,omitempty"` // e.g. "compose.yaml"
-	Platform    string          `json:"platform"`               // e.g. "linux/amd64"
-	Services    []ServiceReport `json:"services"`
-	Footer      string          `json:"footer"` // Mandatory honesty footer
-	ExitCode    int             `json:"exit_code"`
+	Mode        string              `json:"mode"`                   // "check" | "diff"
+	ComposePath string              `json:"compose_path,omitempty"` // e.g. "compose.yaml"
+	Platform    string              `json:"platform"`               // e.g. "linux/amd64"
+	Services    []ServiceReport     `json:"services"`
+	Suppressed  []SuppressedFinding `json:"suppressed,omitempty"`
+	Footer      string              `json:"footer"` // Mandatory honesty footer
+	ExitCode    int                 `json:"exit_code"`
 }

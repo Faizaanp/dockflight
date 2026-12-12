@@ -64,7 +64,7 @@ func TestCLIInspectorDockerInspectParsing(t *testing.T) {
 	if gotBin != "docker" {
 		t.Fatalf("expected bin 'docker', got %q", gotBin)
 	}
-	wantArgs := []string{"image", "inspect", "postgres:17"}
+	wantArgs := []string{"image", "inspect", "--", "postgres:17"}
 	if len(gotArgs) != len(wantArgs) {
 		t.Fatalf("expected args %v, got %v", wantArgs, gotArgs)
 	}

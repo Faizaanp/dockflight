@@ -14,6 +14,9 @@ import (
 //go:embed rules/*.yaml
 var rulesFS embed.FS
 
+// MaxKBRules bounds the total number of KB rules loaded to prevent unbounded work.
+const MaxKBRules = 1000
+
 // Rule defines a curated application-level breaking-upgrade check loaded from YAML.
 type Rule struct {
 	ID           string   `yaml:"id"`
@@ -43,6 +46,7 @@ func LoadEmbedded() (*Engine, error) {
 		return nil, fmt.Errorf("read embedded kb rules dir: %w", err)
 	}
 	var all []Rule
+	seenIDs := make(map[string]bool)
 	for _, entry := range entries {
 		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".yaml") && !strings.HasSuffix(entry.Name(), ".yml")) {
 			continue
@@ -59,18 +63,32 @@ func LoadEmbedded() (*Engine, error) {
 			if err := validateRule(r); err != nil {
 				return nil, fmt.Errorf("invalid rule #%d in %s: %w", i, entry.Name(), err)
 			}
+			if seenIDs[r.ID] {
+				return nil, fmt.Errorf("duplicate rule id %q in %s", r.ID, entry.Name())
+			}
+			seenIDs[r.ID] = true
 		}
 		all = append(all, batch...)
+		if len(all) > MaxKBRules {
+			return nil, fmt.Errorf("kb rule count %d exceeds maximum allowed %d", len(all), MaxKBRules)
+		}
 	}
 	return &Engine{rules: all}, nil
 }
 
 func validateRule(r Rule) error {
-	if strings.TrimSpace(r.ID) == "" {
+	id := strings.TrimSpace(r.ID)
+	if id == "" {
 		return fmt.Errorf("empty rule id")
+	}
+	if !isValidKBID(id) {
+		return fmt.Errorf("rule %q has invalid id charset (expected [A-Z0-9_])", r.ID)
 	}
 	if len(r.Repositories) == 0 {
 		return fmt.Errorf("rule %s has no repositories", r.ID)
+	}
+	if strings.TrimSpace(r.Summary) == "" || strings.TrimSpace(r.Impact) == "" || strings.TrimSpace(r.Fix) == "" {
+		return fmt.Errorf("rule %s must define non-empty summary, impact, and fix", r.ID)
 	}
 	switch r.Trigger {
 	case "skipped_major", "major_transition", "minor_transition":
@@ -85,6 +103,32 @@ func validateRule(r Rule) error {
 		return fmt.Errorf("rule %s has unknown severity %q", r.ID, r.Severity)
 	}
 	return nil
+}
+
+func isValidKBID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// KnownRuleIDs returns the set of all embedded KB rule IDs.
+func KnownRuleIDs() map[string]bool {
+	eng, err := LoadEmbedded()
+	if err != nil || eng == nil {
+		return nil
+	}
+	out := make(map[string]bool, len(eng.rules))
+	for _, r := range eng.rules {
+		out[r.ID] = true
+	}
+	return out
 }
 
 // Rules returns a copy of the loaded KB rules.
@@ -112,7 +156,7 @@ func (e *Engine) Evaluate(oldSnap, newSnap *diff.ImageSnapshot, spec *diff.Servi
 
 	oldRepo := normalizeRepo(oldSnap)
 	newRepo := normalizeRepo(newSnap)
-	if oldRepo == "" || newRepo == "" || !strings.EqualFold(oldRepo, newRepo) {
+	if oldRepo == "" || newRepo == "" {
 		return nil
 	}
 
@@ -123,10 +167,11 @@ func (e *Engine) Evaluate(oldSnap, newSnap *diff.ImageSnapshot, spec *diff.Servi
 
 	var out []diff.Finding
 	for _, r := range e.rules {
-		if !matchesAnyRepo(r.Repositories, newRepo) {
+		if !matchesAnyRepo(r.Repositories, oldRepo) || !matchesAnyRepo(r.Repositories, newRepo) {
 			continue
 		}
-		if !ruleMatches(r, oldSnap, newSnap) {
+		evDetail, ok := ruleMatches(r, oldSnap, newSnap)
+		if !ok {
 			continue
 		}
 		sev, _ := parseSeverity(r.Severity)
@@ -137,7 +182,7 @@ func (e *Engine) Evaluate(oldSnap, newSnap *diff.ImageSnapshot, spec *diff.Servi
 			OldRef:   oldSnap.Ref,
 			NewRef:   newSnap.Ref,
 			Summary:  r.Summary,
-			Evidence: []string{fmt.Sprintf("Matched known upgrade rule %s (%s -> %s)", r.ID, oldSnap.Tag, newSnap.Tag)},
+			Evidence: []string{fmt.Sprintf("Matched known upgrade rule %s (%s)", r.ID, evDetail)},
 			Impact:   r.Impact,
 			Fix:      r.Fix,
 			DocsURL:  diff.DocsURLFor(r.ID),
@@ -188,46 +233,148 @@ func matchesAnyRepo(candidates []string, repo string) bool {
 		if strings.EqualFold(c, repo) {
 			return true
 		}
+		// Match registry-mirrored paths such as mirror/library/mariadb or proxy/immich-app/immich-server.
+		if strings.Contains(c, "/") && strings.HasSuffix(repo, "/"+c) {
+			return true
+		}
 	}
 	return false
 }
 
-func ruleMatches(r Rule, oldSnap, newSnap *diff.ImageSnapshot) bool {
+func ruleMatches(r Rule, oldSnap, newSnap *diff.ImageSnapshot) (string, bool) {
 	switch r.Trigger {
 	case "variant_transition":
-		if strings.TrimSpace(oldSnap.Tag) == "" || strings.TrimSpace(newSnap.Tag) == "" {
-			return false
+		oldState, oldLabel := detectVariantState(oldSnap, r.Variant)
+		newState, newLabel := detectVariantState(newSnap, r.Variant)
+		if oldState == 0 || newState == 0 || oldState == newState {
+			return "", false
 		}
-		oldHas := hasVariantSegment(oldSnap.Tag, r.Variant)
-		newHas := hasVariantSegment(newSnap.Tag, r.Variant)
-		return oldHas != newHas
+		return fmt.Sprintf("%s -> %s", oldLabel, newLabel), true
 
 	case "skipped_major":
 		if r.AllowCalVer {
-			return false
+			return "", false
 		}
-		oldMaj, _, okO := parseMajorMinor(oldSnap.Tag, false)
-		newMaj, _, okN := parseMajorMinor(newSnap.Tag, false)
-		return okO && okN && newMaj-oldMaj > 1
+		oldMaj, _, oldVer, okO := resolveSnapshotVersion(oldSnap, false)
+		newMaj, _, newVer, okN := resolveSnapshotVersion(newSnap, false)
+		if !okO || !okN {
+			return "", false
+		}
+		if newMaj-oldMaj > 1 {
+			return fmt.Sprintf("%s -> %s", oldVer, newVer), true
+		}
+		if newMaj < oldMaj {
+			return fmt.Sprintf("downgrade %s -> %s", oldVer, newVer), true
+		}
+		return "", false
 
 	case "major_transition":
-		oldMaj, _, okO := parseMajorMinor(oldSnap.Tag, r.AllowCalVer)
-		newMaj, _, okN := parseMajorMinor(newSnap.Tag, r.AllowCalVer)
-		return okO && okN && oldMaj <= r.FromMajor && newMaj >= r.ToMajor
+		oldMaj, _, oldVer, okO := resolveSnapshotVersion(oldSnap, r.AllowCalVer)
+		newMaj, _, newVer, okN := resolveSnapshotVersion(newSnap, r.AllowCalVer)
+		if !okO || !okN {
+			return "", false
+		}
+		if oldMaj <= r.FromMajor && newMaj >= r.ToMajor {
+			return fmt.Sprintf("%s -> %s", oldVer, newVer), true
+		}
+		return "", false
 
 	case "minor_transition":
-		oldMaj, oldMin, okO := parseMajorMinor(oldSnap.Tag, r.AllowCalVer)
-		newMaj, newMin, okN := parseMajorMinor(newSnap.Tag, r.AllowCalVer)
+		oldMaj, oldMin, oldVer, okO := resolveSnapshotVersion(oldSnap, r.AllowCalVer)
+		newMaj, newMin, newVer, okN := resolveSnapshotVersion(newSnap, r.AllowCalVer)
 		if !okO || !okN {
-			return false
+			return "", false
 		}
 		oldMatches := oldMaj < r.FromMajor || (oldMaj == r.FromMajor && oldMin <= r.FromMinor)
 		newMatches := newMaj > r.ToMajor || (newMaj == r.ToMajor && newMin >= r.ToMinor)
-		return oldMatches && newMatches
+		if oldMatches && newMatches {
+			return fmt.Sprintf("%s -> %s", oldVer, newVer), true
+		}
+		return "", false
 
 	default:
-		return false
+		return "", false
 	}
+}
+
+// detectVariantState returns +1 if the snapshot has the variant, -1 if it clearly does not,
+// and 0 if unknown (e.g. digest-only snapshot with no tag and no config signal).
+func detectVariantState(snap *diff.ImageSnapshot, variant string) (int, string) {
+	if snap == nil {
+		return 0, ""
+	}
+	tag := strings.TrimSpace(snap.Tag)
+	if tag != "" {
+		if hasVariantSegment(tag, variant) {
+			return 1, tag
+		}
+		return -1, tag
+	}
+	// Fallback for digest-only snapshots (e.g. gitea/gitea@sha256:...) using image config.
+	if strings.EqualFold(strings.TrimSpace(variant), "rootless") {
+		if snap.Volumes["/var/lib/gitea"] || strings.EqualFold(snap.Env["GITEA_WORK_DIR"], "/var/lib/gitea") {
+			return 1, "digest(rootless)"
+		}
+		if snap.Volumes["/data"] || strings.EqualFold(snap.WorkingDir, "/data") {
+			return -1, "digest(standard)"
+		}
+	}
+	return 0, ""
+}
+
+var versionEnvKeys = []string{
+	"MARIADB_VERSION",
+	"MYSQL_VERSION",
+	"PG_VERSION",
+	"PG_MAJOR",
+	"NEXTCLOUD_VERSION",
+	"GITEA_VERSION",
+	"GRAFANA_VERSION",
+	"PAPERLESS_VERSION",
+	"KEYCLOAK_VERSION",
+	"AUTHENTIK_VERSION",
+	"AUTHELIA_VERSION",
+	"VERSION",
+	"APP_VERSION",
+}
+
+// resolveSnapshotVersion extracts (major, minor, displayLabel, ok) from snap.Tag first,
+// falling back to OCI version labels and well-known image config ENV version variables
+// so floating tags like :lts or :latest still trigger KB rules.
+func resolveSnapshotVersion(snap *diff.ImageSnapshot, allowCalVer bool) (int, int, string, bool) {
+	if snap == nil {
+		return 0, 0, "", false
+	}
+	if tag := strings.TrimSpace(snap.Tag); tag != "" {
+		if maj, min, ok := parseMajorMinor(tag, allowCalVer); ok {
+			return maj, min, tag, true
+		}
+	}
+	if snap.Labels != nil {
+		if v := strings.TrimSpace(snap.Labels["org.opencontainers.image.version"]); v != "" {
+			if maj, min, ok := parseMajorMinor(v, allowCalVer); ok {
+				return maj, min, formatResolvedLabel(snap.Tag, v), true
+			}
+		}
+	}
+	if snap.Env != nil {
+		for _, k := range versionEnvKeys {
+			if v := strings.TrimSpace(snap.Env[k]); v != "" {
+				if maj, min, ok := parseMajorMinor(v, allowCalVer); ok {
+					return maj, min, formatResolvedLabel(snap.Tag, v), true
+				}
+			}
+		}
+	}
+	return 0, 0, "", false
+}
+
+func formatResolvedLabel(tag, resolved string) string {
+	t := strings.TrimSpace(tag)
+	if t == "" {
+		return resolved
+	}
+	return fmt.Sprintf("%s [%s]", t, resolved)
 }
 
 func hasVariantSegment(tag, variant string) bool {
@@ -247,12 +394,21 @@ func parseMajorMinor(tag string, allowCalVer bool) (int, int, bool) {
 	if t == "" {
 		return 0, 0, false
 	}
+	// Strip Debian package epoch prefix such as "1:11.4.2+maria~ubu2404".
+	if colon := strings.IndexByte(t, ':'); colon > 0 && colon <= 3 {
+		if _, err := strconv.Atoi(t[:colon]); err == nil {
+			t = t[colon+1:]
+		}
+	}
 	t = strings.TrimPrefix(strings.TrimPrefix(t, "v"), "V")
 	if dash := strings.IndexByte(t, '-'); dash != -1 {
 		t = t[:dash]
 	}
 	if plus := strings.IndexByte(t, '+'); plus != -1 {
 		t = t[:plus]
+	}
+	if tilde := strings.IndexByte(t, '~'); tilde != -1 {
+		t = t[:tilde]
 	}
 	if t == "" {
 		return 0, 0, false

@@ -43,6 +43,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 	var useDaemon bool
 	var daemonBin string
 	var recursiveDir string
+	var allowIgnoreCritical bool
 
 	cmd := &cobra.Command{
 		Use:   "check",
@@ -120,6 +121,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 			var hasRootIgnore bool
 			var rootIgnore config.IgnoreFile
 			var stackIgnores map[string]config.IgnoreFile
+			var stackErrors []string
 
 			if recursiveSet {
 				stackFiles, err := compose.DiscoverRecursiveComposeFiles(recursiveDir)
@@ -136,7 +138,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 					absRoot = cleanRoot
 				}
 				rootIgnorePath := filepath.Join(cleanRoot, config.DefaultIgnoreFileName)
-				rootIgnore, hasRootIgnore, err = config.LoadIgnoreFile(rootIgnorePath)
+				rootIgnore, hasRootIgnore, err = loadIgnoreForMode(ctx, gitBase, rootIgnorePath, cleanRoot)
 				if err != nil {
 					return err
 				}
@@ -152,6 +154,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 
 				stackIgnores = make(map[string]config.IgnoreFile)
 				lockedStacks := 0
+				skippedUnlocked := 0
 
 				for _, cf := range stackFiles {
 					absCF, absCFErr := filepath.Abs(cf)
@@ -169,11 +172,18 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 						absStackDir = stackDir
 					}
 
+					stackLabel := path.Dir(relCompose)
+					if stackLabel == "." {
+						stackLabel = relCompose
+					}
+
 					if absStackDir != absRoot {
 						stackIgnorePath := filepath.Join(stackDir, config.DefaultIgnoreFileName)
-						stackIgnore, hasStackIgnore, igErr := config.LoadIgnoreFile(stackIgnorePath)
+						stackIgnore, hasStackIgnore, igErr := loadIgnoreForMode(ctx, gitBase, stackIgnorePath, stackDir)
 						if igErr != nil {
-							return igErr
+							stackErrors = append(stackErrors, fmt.Sprintf("stack %s: %v", relCompose, igErr))
+							fmt.Fprintf(stderr, "warning: stack %s: %v\n", relCompose, igErr)
+							continue
 						}
 						if hasStackIgnore {
 							stackIgnores[relCompose] = stackIgnore
@@ -181,10 +191,11 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 					}
 
 					stackOpts := compose.LoadOptions{
-						Files:      []string{cf},
-						EnvFile:    envFile,
-						WorkingDir: stackDir,
-						Stderr:     stderr,
+						Files:       []string{cf},
+						EnvFile:     envFile,
+						WorkingDir:  stackDir,
+						ContainRoot: absRoot,
+						Stderr:      stderr,
 					}
 
 					var stackPairs []compose.TargetPair
@@ -196,7 +207,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 						var specs map[string]*diff.ServiceSpec
 						specs, _, stackErr = compose.LoadSpecs(ctx, stackOpts)
 						if stackErr == nil {
-							stackPairs, stackErr = discoverLatestPairs(ctx, client, specs, gf.Concurrency, stderr)
+							stackPairs, stackErr = discoverLatestPairs(ctx, client, specs, gf.Concurrency, stackLabel, stderr)
 						}
 					case useDaemon:
 						var specs map[string]*diff.ServiceSpec
@@ -208,10 +219,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 						stackLockPath := filepath.Join(stackDir, lock.DefaultFileName)
 						lf, lErr := lock.Read(stackLockPath)
 						if errors.Is(lErr, os.ErrNotExist) {
-							stackLabel := path.Dir(relCompose)
-							if stackLabel == "." {
-								stackLabel = relCompose
-							}
+							skippedUnlocked++
 							fmt.Fprintf(stderr, "note: stack %s: no dockflight.lock found; skipping\n", stackLabel)
 							continue
 						}
@@ -230,7 +238,9 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 						if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 							return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, stackErr)
 						}
-						return stackErr
+						stackErrors = append(stackErrors, fmt.Sprintf("stack %s: %v", relCompose, stackErr))
+						fmt.Fprintf(stderr, "warning: stack %s: %v\n", relCompose, stackErr)
+						continue
 					}
 					if err := ctx.Err(); err != nil {
 						if gf.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) {
@@ -254,7 +264,10 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 					pairs = append(pairs, stackPairs...)
 				}
 
-				if !latest && !useDaemon && gitBase == "" && lockedStacks == 0 {
+				if skippedUnlocked > 0 {
+					fmt.Fprintf(stderr, "note: %d of %d discovered stack(s) skipped (no dockflight.lock)\n", skippedUnlocked, len(stackFiles))
+				}
+				if !latest && !useDaemon && gitBase == "" && lockedStacks == 0 && len(stackErrors) == 0 {
 					return errors.New("no dockflight.lock found in any discovered stack; run 'dockflight lock', pass --daemon, or specify --git-base or --latest")
 				}
 				displayPath = filepath.ToSlash(cleanRoot)
@@ -282,7 +295,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 							UserAgent: "dockflight/" + Version,
 						})
 						if err == nil {
-							pairs, err = discoverLatestPairs(ctx, client, specs, gf.Concurrency, stderr)
+							pairs, err = discoverLatestPairs(ctx, client, specs, gf.Concurrency, "", stderr)
 							if err != nil && gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 								err = fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
 							}
@@ -318,7 +331,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				if resolvedFiles, rErr := compose.DiscoverFiles("", files); rErr == nil && len(resolvedFiles) > 0 {
 					composeDir = filepath.Dir(resolvedFiles[0])
 				}
-				ignoreCfg, _, err = config.DiscoverAndLoad(composeDir, ".")
+				ignoreCfg, _, err = discoverIgnoreForMode(ctx, gitBase, composeDir, ".")
 				if err != nil {
 					return err
 				}
@@ -353,44 +366,61 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			suppressedCount := 0
+			applyOpts := config.ApplyOptions{
+				AllowCritical: allowIgnoreCritical,
+				Ctx:           ctx,
+			}
+			var suppressed []diff.SuppressedFinding
+			var suppressWarnings []string
 			if recursiveSet {
 				for i := range svcReports {
 					if i < len(pairs) && pairs[i].Spec != nil {
 						svcReports[i].ComposeFile = pairs[i].Spec.ComposeFile
 					}
 					if stackIg, ok := stackIgnores[svcReports[i].ComposeFile]; ok {
-						filtered, n := stackIg.ApplySuppressions(svcReports[i : i+1])
+						filtered, s, w := stackIg.ApplySuppressionsWithOptions(svcReports[i:i+1], applyOpts)
 						svcReports[i] = filtered[0]
-						suppressedCount += n
+						suppressed = append(suppressed, s...)
+						suppressWarnings = append(suppressWarnings, w...)
 					}
 				}
 				if hasRootIgnore {
-					var n int
-					svcReports, n = rootIgnore.ApplySuppressions(svcReports)
-					suppressedCount += n
+					var s []diff.SuppressedFinding
+					var w []string
+					svcReports, s, w = rootIgnore.ApplySuppressionsWithOptions(svcReports, applyOpts)
+					suppressed = append(suppressed, s...)
+					suppressWarnings = append(suppressWarnings, w...)
 				}
 			} else if len(ignoreCfg.Ignore) > 0 {
-				var n int
-				svcReports, n = ignoreCfg.ApplySuppressions(svcReports)
-				suppressedCount += n
+				var s []diff.SuppressedFinding
+				var w []string
+				svcReports, s, w = ignoreCfg.ApplySuppressionsWithOptions(svcReports, applyOpts)
+				suppressed = append(suppressed, s...)
+				suppressWarnings = append(suppressWarnings, w...)
+			}
+			for _, w := range suppressWarnings {
+				fmt.Fprintf(stderr, "warning: %s\n", w)
 			}
 
 			code := diff.ComputeExitCode(svcReports, gf.Strict)
 			footer := diff.MandatoryFooter
-			if suppressedCount > 0 {
-				footer = fmt.Sprintf("%s\n(%d finding(s) suppressed via .dockflight.yml)", diff.MandatoryFooter, suppressedCount)
+			if len(suppressed) > 0 {
+				footer = fmt.Sprintf("%s\n(%d finding(s) suppressed via .dockflight.yml: %s)", diff.MandatoryFooter, len(suppressed), formatSuppressedSummary(suppressed))
 			}
 			rep := diff.Report{
 				Mode:        "check",
 				ComposePath: displayPath,
 				Platform:    oci.FormatPlatform(plat),
 				Services:    svcReports,
+				Suppressed:  suppressed,
 				Footer:      footer,
 				ExitCode:    code,
 			}
 			if err := output.Render(stdout, gf.Format, rep, isTTY(stdout)); err != nil {
 				return err
+			}
+			if len(stackErrors) > 0 {
+				return &codedError{code: 3, err: fmt.Errorf("%d stack(s) failed during recursive scan: %s", len(stackErrors), strings.Join(stackErrors, "; "))}
 			}
 			if code != 0 {
 				return &codedError{code: code}
@@ -408,6 +438,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().BoolVar(&useDaemon, "daemon", false, "Inspect current local image(s) from Docker/Podman daemon")
 	cmd.Flags().StringVar(&daemonBin, "daemon-bin", "docker", "Container CLI binary for --daemon (e.g. docker, podman)")
 	cmd.Flags().StringVar(&recursiveDir, "recursive", "", "Recursively scan directory for Compose stacks")
+	cmd.Flags().BoolVar(&allowIgnoreCritical, "allow-ignore-critical", false, "Allow .dockflight.yml to suppress CRITICAL findings")
 	return cmd
 }
 
@@ -491,7 +522,7 @@ func buildPairsFromLockfile(lf lock.File, lockPath string, specs map[string]*dif
 	return pairs, nil
 }
 
-func discoverLatestPairs(ctx context.Context, client *oci.Client, specs map[string]*diff.ServiceSpec, concurrency int, stderr io.Writer) ([]compose.TargetPair, error) {
+func discoverLatestPairs(ctx context.Context, client *oci.Client, specs map[string]*diff.ServiceSpec, concurrency int, stackPrefix string, stderr io.Writer) ([]compose.TargetPair, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -552,7 +583,11 @@ func discoverLatestPairs(ctx context.Context, client *oci.Client, specs map[stri
 		spec := specs[svcName]
 		res := results[i]
 		if !res.found {
-			fmt.Fprintf(stderr, "note: service %s (%s): no newer flavor-compatible semver tag (already newest or non-semver tag); skipping\n", svcName, spec.Image)
+			label := svcName
+			if stackPrefix != "" {
+				label = stackPrefix + "/" + svcName
+			}
+			fmt.Fprintf(stderr, "note: service %s (%s): no newer flavor-compatible semver tag (already newest or non-semver tag); skipping\n", label, spec.Image)
 			continue
 		}
 		pairs = append(pairs, compose.TargetPair{
@@ -675,4 +710,78 @@ func sortFindings(findings []diff.Finding) {
 		}
 		return findings[i].Summary < findings[j].Summary
 	})
+}
+
+func loadIgnoreForMode(ctx context.Context, gitBase, ignorePath, wd string) (config.IgnoreFile, bool, error) {
+	if strings.TrimSpace(gitBase) != "" {
+		data, found, err := compose.ReadGitBaseFile(ctx, gitBase, ignorePath, wd)
+		if err != nil {
+			return config.IgnoreFile{}, false, err
+		}
+		if !found {
+			return config.IgnoreFile{}, false, nil
+		}
+		cfg, err := config.ParseIgnoreBytes(gitBase+":"+filepath.ToSlash(ignorePath), data)
+		if err != nil {
+			return config.IgnoreFile{}, false, err
+		}
+		return cfg, true, nil
+	}
+	return config.LoadIgnoreFile(ignorePath)
+}
+
+func discoverIgnoreForMode(ctx context.Context, gitBase string, dirs ...string) (config.IgnoreFile, string, error) {
+	if strings.TrimSpace(gitBase) == "" {
+		return config.DiscoverAndLoadContext(ctx, dirs...)
+	}
+	repoWD := ""
+	for _, d := range dirs {
+		if strings.TrimSpace(d) != "" {
+			repoWD = filepath.Clean(d)
+			break
+		}
+	}
+	seen := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return config.IgnoreFile{}, "", err
+			}
+		}
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		cleanDir := filepath.Clean(dir)
+		if seen[cleanDir] {
+			continue
+		}
+		seen[cleanDir] = true
+
+		candidate := filepath.Join(cleanDir, config.DefaultIgnoreFileName)
+		cfg, found, err := loadIgnoreForMode(ctx, gitBase, candidate, repoWD)
+		if err != nil {
+			return config.IgnoreFile{}, "", err
+		}
+		if found {
+			return cfg, candidate, nil
+		}
+	}
+	return config.IgnoreFile{}, "", nil
+}
+
+func formatSuppressedSummary(suppressed []diff.SuppressedFinding) string {
+	const maxItems = 10
+	parts := make([]string, 0, min(len(suppressed), maxItems)+1)
+	for i, s := range suppressed {
+		if i >= maxItems {
+			parts = append(parts, fmt.Sprintf("+%d more", len(suppressed)-maxItems))
+			break
+		}
+		label := fmt.Sprintf("%s[%s]", s.RuleID, s.Severity.String())
+		if s.Service != "" {
+			label = s.Service + ":" + label
+		}
+		parts = append(parts, label)
+	}
+	return strings.Join(parts, ", ")
 }

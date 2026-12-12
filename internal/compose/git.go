@@ -114,3 +114,44 @@ func ExportGitBaseFiles(ctx context.Context, gitRef string, files []string, wd s
 	}
 	return exported, cleanup, nil
 }
+
+// ReadGitBaseFile reads a single file (e.g., .dockflight.yml) at gitRef from the git repository.
+// Returns (nil, false, nil) if the file does not exist at gitRef or is outside the repo.
+func ReadGitBaseFile(ctx context.Context, gitRef, filePath, wd string) ([]byte, bool, error) {
+	if strings.TrimSpace(gitRef) == "" || strings.TrimSpace(filePath) == "" {
+		return nil, false, nil
+	}
+	absF, err := filepath.Abs(filePath)
+	if err != nil {
+		return nil, false, err
+	}
+	topCmd := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel")
+	if wd != "" {
+		topCmd.Dir = wd
+	} else {
+		topCmd.Dir = filepath.Dir(absF)
+	}
+	topOut, err := topCmd.CombinedOutput()
+	if err != nil {
+		return nil, false, fmt.Errorf("git rev-parse --show-toplevel failed: %s", strings.TrimSpace(string(topOut)))
+	}
+	repoRoot := normalizeHostPath(string(topOut))
+	normAbsF := normalizeHostPath(absF)
+	rel, err := filepath.Rel(repoRoot, normAbsF)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, false, nil
+	}
+	posixRel := filepath.ToSlash(rel)
+	var stdout, stderr bytes.Buffer
+	showCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "show", gitRef+":"+posixRel)
+	showCmd.Stdout = &stdout
+	showCmd.Stderr = &stderr
+	if err := showCmd.Run(); err != nil {
+		errMsg := stderr.String()
+		if strings.Contains(errMsg, "does not exist in") || strings.Contains(errMsg, "exists on disk, but not in") || strings.Contains(errMsg, "Path ") {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("git show %s:%s failed: %s", gitRef, posixRel, strings.TrimSpace(errMsg))
+	}
+	return stdout.Bytes(), true, nil
+}

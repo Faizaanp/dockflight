@@ -8,12 +8,12 @@ import (
 )
 
 var fallbackGitHubRepos = map[string]string{
-	"library/redis":   "redis/redis",
-	"library/valkey":  "valkey-io/valkey",
-	"library/traefik": "traefik/traefik",
-	"library/caddy":   "caddyserver/caddy",
-	"grafana/grafana": "grafana/grafana",
-	"immich/server":   "immich-app/immich",
+	"library/redis":            "redis/redis",
+	"library/valkey":           "valkey-io/valkey",
+	"library/traefik":          "traefik/traefik",
+	"library/caddy":            "caddyserver/caddy",
+	"grafana/grafana":          "grafana/grafana",
+	"immich-app/immich-server": "immich-app/immich",
 }
 
 // ResolveGitHubRepo extracts "owner/repo" from org.opencontainers.image.source

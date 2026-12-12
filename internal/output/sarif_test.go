@@ -43,8 +43,12 @@ type parsedSARIFLog struct {
 					ArtifactLocation struct {
 						URI string `json:"uri"`
 					} `json:"artifactLocation"`
+					Region struct {
+						StartLine int `json:"startLine"`
+					} `json:"region"`
 				} `json:"physicalLocation"`
 			} `json:"locations"`
+			PartialFingerprints map[string]string `json:"partialFingerprints"`
 		} `json:"results"`
 	} `json:"runs"`
 }
@@ -186,10 +190,10 @@ func TestRenderSARIFStructureSeveritiesRulesAndUnescapedJSON(t *testing.T) {
 		summary string
 		helpURI string
 	}{
-		{"BASE_OS_SHIFT", "warning", "Base OS changed", diff.DocsURLFor("BASE_OS_SHIFT")},
-		{"DATA_PATH_OUTSIDE_MOUNT", "error", "Data path PGDATA moved -> outside mount", diff.DocsURLFor("DATA_PATH_OUTSIDE_MOUNT")},
+		{"BASE_OS_SHIFT", "warning", "Image base OS/libc family shifted", diff.DocsURLFor("BASE_OS_SHIFT")},
+		{"DATA_PATH_OUTSIDE_MOUNT", "error", "Container data path moved outside Compose mount", diff.DocsURLFor("DATA_PATH_OUTSIDE_MOUNT")},
 		{"UID_CHANGED", "error", "Runtime UID changed", diff.DocsURLFor("UID_CHANGED")},
-		{"UNPINNED_TAG", "note", "Unpinned image tag", diff.DocsURLFor("UNPINNED_TAG")},
+		{"UNPINNED_TAG", "note", "Image uses unpinned :latest or untagged reference", diff.DocsURLFor("UNPINNED_TAG")},
 	}
 	for i, w := range wantRuleOrder {
 		got := driver.Rules[i]
@@ -214,8 +218,14 @@ func TestRenderSARIFStructureSeveritiesRulesAndUnescapedJSON(t *testing.T) {
 	if results[0].RuleID != "DATA_PATH_OUTSIDE_MOUNT" || results[0].Level != "error" {
 		t.Errorf("result[0] = %+v", results[0])
 	}
-	if results[0].Message.Text != "[db] Data path PGDATA moved -> outside mount — Postgres 18+ refuses to start & fails boot." {
+	if results[0].Message.Text != "[db] Data path PGDATA moved -> outside mount (postgres:17 -> postgres:18) — Postgres 18+ refuses to start & fails boot." {
 		t.Errorf("result[0].message.text = %q", results[0].Message.Text)
+	}
+	if results[0].PartialFingerprints["primaryLocationLineHash"] == "" {
+		t.Errorf("expected non-empty partialFingerprints on SARIF result")
+	}
+	if results[0].Locations[0].PhysicalLocation.Region.StartLine != 1 {
+		t.Errorf("expected region.startLine = 1, got %d", results[0].Locations[0].PhysicalLocation.Region.StartLine)
 	}
 	if results[1].Level != "error" || results[2].Level != "warning" || results[3].Level != "note" || results[4].Level != "note" {
 		t.Errorf("unexpected result levels: %+v", results)

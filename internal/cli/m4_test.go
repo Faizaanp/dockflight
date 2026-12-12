@@ -485,9 +485,12 @@ func TestM4AcceptanceBaseOSShiftSuppressionsAndFooterAudit(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &suppressedRep); err != nil {
 		t.Fatalf("invalid json after suppression: %v", err)
 	}
-	wantFooter := diff.MandatoryFooter + "\n(1 finding(s) suppressed via .dockflight.yml)"
+	wantFooter := diff.MandatoryFooter + "\n(1 finding(s) suppressed via .dockflight.yml: worker:BASE_OS_SHIFT[MEDIUM])"
 	if suppressedRep.Footer != wantFooter {
 		t.Fatalf("footer = %q, want %q", suppressedRep.Footer, wantFooter)
+	}
+	if len(suppressedRep.Suppressed) != 1 || suppressedRep.Suppressed[0].RuleID != "BASE_OS_SHIFT" || suppressedRep.Suppressed[0].Severity != diff.SeverityMedium {
+		t.Fatalf("expected structured suppressed audit entry, got %+v", suppressedRep.Suppressed)
 	}
 	if len(suppressedRep.Services) != 1 || len(suppressedRep.Services[0].Findings) != 0 {
 		t.Fatalf("expected worker service preserved with 0 findings, got %+v", suppressedRep.Services)
@@ -508,8 +511,8 @@ func TestM4AcceptanceBaseOSShiftSuppressionsAndFooterAudit(t *testing.T) {
 				t.Fatalf("format %s missing MandatoryFooter line %q:\n%s", fmtName, line, outStr)
 			}
 		}
-		if !strings.Contains(outStr, "(1 finding(s) suppressed via .dockflight.yml)") {
-			t.Fatalf("format %s missing suppression count:\n%s", fmtName, outStr)
+		if !strings.Contains(outStr, "(1 finding(s) suppressed via .dockflight.yml: worker:BASE_OS_SHIFT[MEDIUM])") {
+			t.Fatalf("format %s missing suppression audit:\n%s", fmtName, outStr)
 		}
 	}
 
@@ -564,7 +567,7 @@ func TestM4AcceptanceBaseOSShiftSuppressionsAndFooterAudit(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &partialRep); err != nil {
 		t.Fatalf("invalid json: %v", err)
 	}
-	if !strings.Contains(partialRep.Footer, "(1 finding(s) suppressed via .dockflight.yml)") {
+	if !strings.Contains(partialRep.Footer, "(1 finding(s) suppressed via .dockflight.yml: beta/web:EXPOSED_PORT_CHANGED[MEDIUM])") {
 		t.Fatalf("expected 1 suppressed finding in footer, got %q", partialRep.Footer)
 	}
 	for _, s := range partialRep.Services {
@@ -596,7 +599,7 @@ func TestM4AcceptanceBaseOSShiftSuppressionsAndFooterAudit(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &fullSuppressed); err != nil {
 		t.Fatalf("invalid json: %v", err)
 	}
-	if !strings.Contains(fullSuppressed.Footer, "(2 finding(s) suppressed via .dockflight.yml)") {
+	if !strings.Contains(fullSuppressed.Footer, "(2 finding(s) suppressed via .dockflight.yml:") {
 		t.Fatalf("expected 2 suppressed findings in footer, got %q", fullSuppressed.Footer)
 	}
 
@@ -623,7 +626,7 @@ func TestM4AcceptanceBaseOSShiftSuppressionsAndFooterAudit(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	code = Run([]string{"check", "-f", badCompose, "--base-file", badCompose, "--no-cache", "--no-releases"}, &out, &errBuf)
-	if code != 3 || !strings.Contains(errBuf.String(), "must specify service or rule") {
+	if code != 3 || !strings.Contains(errBuf.String(), "must specify rule") {
 		t.Fatalf("expected empty ignore rule to fail closed with exit 3, got code=%d stderr=%q", code, errBuf.String())
 	}
 
@@ -634,7 +637,7 @@ func TestM4AcceptanceBaseOSShiftSuppressionsAndFooterAudit(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	code = Run([]string{"check", "--recursive", recDir, "--platform", "linux/amd64", "--no-cache", "--no-releases"}, &out, &errBuf)
-	if code != 3 || !strings.Contains(errBuf.String(), "must specify service or rule") {
+	if code != 3 || !strings.Contains(errBuf.String(), "must specify rule") {
 		t.Fatalf("expected malformed stack-local .dockflight.yml in --recursive to fail closed with exit 3, got code=%d stderr=%q", code, errBuf.String())
 	}
 }
@@ -736,7 +739,7 @@ func TestM4AcceptanceSARIFOutputAndSecretSafety(t *testing.T) {
 	if !strings.Contains(driver.FullDescription.Text, diff.MandatoryFooter) {
 		t.Fatalf("driver.fullDescription.text missing MandatoryFooter: %q", driver.FullDescription.Text)
 	}
-	if !strings.Contains(driver.FullDescription.Text, "(1 finding(s) suppressed via .dockflight.yml)") {
+	if !strings.Contains(driver.FullDescription.Text, "(1 finding(s) suppressed via .dockflight.yml: db:STOPSIGNAL_CHANGED[INFO])") {
 		t.Fatalf("driver.fullDescription.text missing suppression count: %q", driver.FullDescription.Text)
 	}
 	if len(driver.Rules) == 0 {

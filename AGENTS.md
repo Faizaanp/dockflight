@@ -6,7 +6,7 @@
 
 - **One-liner:** Compose-aware OCI image-contract diff, run before you update.
 - **Module path:** `github.com/faizaanp/dockflight`
-- **Language:** Go 1.25+ (with Go toolchain auto-upgrade allowed if `compose-go/v2` requires a newer point release, or pinned cleanly in `go.mod`)
+- **Language:** Go 1.25+ (currently pinned to Go 1.26.x in `go.mod`)
 - **License:** MIT
 - **Scope honesty invariant:**
   - **DO say:** *"Catches image-contract changes that collide with your Compose setup: data paths, UID, dropped platforms, entrypoint/cmd, ports, env defaults, healthchecks."*

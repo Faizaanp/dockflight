@@ -1,10 +1,14 @@
 package config
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/faizaanp/dockflight/internal/diff"
 )
@@ -30,7 +34,10 @@ func TestLoadIgnoreFile_ValidAndTrimmed(t *testing.T) {
   - rule: "  unpinned_tag  "
   - service: "  legacy-app "
     rule: ENV_DEFAULT_CHANGED
+    reason: "handled by app wrapper"
+    expires: "2027-06-01"
   - service: stack/db
+    rule: BASE_OS_SHIFT
 `
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
@@ -45,9 +52,9 @@ func TestLoadIgnoreFile_ValidAndTrimmed(t *testing.T) {
 	}
 	want := IgnoreFile{
 		Ignore: []IgnoreRule{
-			{Rule: "unpinned_tag"},
-			{Service: "legacy-app", Rule: "ENV_DEFAULT_CHANGED"},
-			{Service: "stack/db"},
+			{Rule: "UNPINNED_TAG"},
+			{Service: "legacy-app", Rule: "ENV_DEFAULT_CHANGED", Reason: "handled by app wrapper", Expires: "2027-06-01"},
+			{Service: "stack/db", Rule: "BASE_OS_SHIFT"},
 		},
 	}
 	if !reflect.DeepEqual(cfg, want) {
@@ -78,6 +85,7 @@ func TestLoadIgnoreFile_InvalidCases(t *testing.T) {
 	tests := []struct {
 		name    string
 		content string
+		wantErr string
 	}{
 		{
 			name:    "malformed yaml",
@@ -94,10 +102,32 @@ func TestLoadIgnoreFile_InvalidCases(t *testing.T) {
 		{
 			name:    "empty rule object",
 			content: "ignore:\n  - {}\n",
+			wantErr: "must specify rule",
 		},
 		{
 			name:    "whitespace-only service and rule",
 			content: "ignore:\n  - service: \"   \"\n    rule: \"\\t\"\n",
+			wantErr: "must specify rule",
+		},
+		{
+			name:    "service-only wildcard rejected",
+			content: "ignore:\n  - service: db\n",
+			wantErr: "service-only wildcards are not allowed",
+		},
+		{
+			name:    "unknown field typo rejected",
+			content: "ignore:\n  - service: db\n    rul: UNPINNED_TAG\n",
+			wantErr: "not found in type",
+		},
+		{
+			name:    "unknown rule ID rejected",
+			content: "ignore:\n  - rule: MADE_UP_RULE\n",
+			wantErr: "unknown rule ID",
+		},
+		{
+			name:    "invalid expires format rejected",
+			content: "ignore:\n  - rule: UNPINNED_TAG\n    expires: tomorrow\n",
+			wantErr: "invalid expires date",
 		},
 	}
 
@@ -114,8 +144,50 @@ func TestLoadIgnoreFile_InvalidCases(t *testing.T) {
 			if found {
 				t.Fatalf("expected found=false on error")
 			}
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
 		})
 	}
+}
+
+func TestLoadIgnoreFile_ResourceBounds(t *testing.T) {
+	t.Run("oversized file rejected", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), DefaultIgnoreFileName)
+		big := bytes.Repeat([]byte("# a"), MaxIgnoreFileBytes/2)
+		if err := os.WriteFile(path, big, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := LoadIgnoreFile(path)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed") {
+			t.Fatalf("expected size limit error, got %v", err)
+		}
+	})
+
+	t.Run("yaml alias bomb rejected", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("a: &a [\"x\",\"x\",\"x\",\"x\"]\n")
+		sb.WriteString("ignore:\n")
+		for i := 0; i < MaxYAMLAliases+5; i++ {
+			sb.WriteString("  - *a\n")
+		}
+		_, err := ParseIgnoreBytes("bomb.yml", []byte(sb.String()))
+		if err == nil || !strings.Contains(err.Error(), "alias count exceeds") {
+			t.Fatalf("expected alias bomb rejection, got %v", err)
+		}
+	})
+
+	t.Run("too many entries rejected", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("ignore:\n")
+		for i := 0; i < MaxIgnoreRules+1; i++ {
+			sb.WriteString("  - rule: UNPINNED_TAG\n")
+		}
+		_, err := ParseIgnoreBytes("many.yml", []byte(sb.String()))
+		if err == nil || !strings.Contains(err.Error(), "exceed maximum allowed") {
+			t.Fatalf("expected max entries error, got %v", err)
+		}
+	})
 }
 
 func TestLoadIgnoreFile_DirectoryReturnsError(t *testing.T) {
@@ -143,7 +215,6 @@ func TestDiscoverAndLoad_OrderDedupAndFailClosed(t *testing.T) {
 		}
 	}
 
-	// Neither dirEmpty nor missing dir has an ignore file -> ("", nil)
 	cfg, foundPath, err := DiscoverAndLoad("", "  ", dirEmpty, filepath.Join(root, "nonexistent"))
 	if err != nil {
 		t.Fatalf("unexpected error when no ignore file exists: %v", err)
@@ -152,13 +223,12 @@ func TestDiscoverAndLoad_OrderDedupAndFailClosed(t *testing.T) {
 		t.Fatalf("expected empty discovery result, got path=%q cfg=%+v", foundPath, cfg)
 	}
 
-	// Write files in both dirA and dirB; dirA must win when listed first.
 	fileA := filepath.Join(dirA, DefaultIgnoreFileName)
 	fileB := filepath.Join(dirB, DefaultIgnoreFileName)
 	if err := os.WriteFile(fileA, []byte("ignore:\n  - rule: UNPINNED_TAG\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(fileB, []byte("ignore:\n  - rule: PORT_REMOVED\n"), 0o644); err != nil {
+	if err := os.WriteFile(fileB, []byte("ignore:\n  - rule: EXPOSED_PORT_CHANGED\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -173,6 +243,13 @@ func TestDiscoverAndLoad_OrderDedupAndFailClosed(t *testing.T) {
 		t.Fatalf("unexpected cfg from dirA: %+v", cfg)
 	}
 
+	// Context cancellation honored.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := DiscoverAndLoadContext(ctx, dirA); err == nil {
+		t.Fatalf("expected context cancellation error")
+	}
+
 	// Malformed file in dirA must fail closed even though dirB is valid.
 	if err := os.WriteFile(fileA, []byte("ignore:\n  - service: \"\"\n    rule: \"\"\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -183,7 +260,7 @@ func TestDiscoverAndLoad_OrderDedupAndFailClosed(t *testing.T) {
 	}
 }
 
-func TestApplySuppressions(t *testing.T) {
+func TestApplySuppressions_CriticalBlockedByDefaultAndAuditTrail(t *testing.T) {
 	reports := []diff.ServiceReport{
 		{
 			Service: "web",
@@ -191,7 +268,7 @@ func TestApplySuppressions(t *testing.T) {
 			NewRef:  "nginx:latest",
 			Findings: []diff.Finding{
 				{RuleID: "UNPINNED_TAG", Service: "web", Severity: diff.SeverityInfo},
-				{RuleID: "PORT_REMOVED", Service: "", Severity: diff.SeverityHigh}, // empty Finding.Service falls back to ServiceReport.Service
+				{RuleID: "EXPOSED_PORT_CHANGED", Service: "", Severity: diff.SeverityHigh},
 			},
 		},
 		{
@@ -204,14 +281,6 @@ func TestApplySuppressions(t *testing.T) {
 			},
 		},
 		{
-			Service: "nested/homelab/app",
-			OldRef:  "app:1",
-			NewRef:  "app:2",
-			Findings: []diff.Finding{
-				{RuleID: "BASE_OS_SHIFT", Service: "nested/homelab/app", Severity: diff.SeverityInfo},
-			},
-		},
-		{
 			Service: "other/jellyfin",
 			OldRef:  "jellyfin/jellyfin:10.9",
 			NewRef:  "jellyfin/jellyfin:10.10",
@@ -221,57 +290,68 @@ func TestApplySuppressions(t *testing.T) {
 		},
 	}
 
-	// Snapshot original slice lengths and contents to verify non-mutation.
-	origWebLen := len(reports[0].Findings)
-	origMediaLen := len(reports[1].Findings)
-
 	ignore := IgnoreFile{
 		Ignore: []IgnoreRule{
-			{Rule: "unpinned_tag"},                                   // case-insensitive rule-only
-			{Rule: "UNPINNED_TAG"},                                   // duplicate overlap: must still count once
-			{Service: "web", Rule: "port_removed"},                   // uses ServiceReport.Service fallback
-			{Service: "jellyfin", Rule: "ENV_DEFAULT_CHANGED"},       // unqualified leaf matches media/jellyfin
-			{Service: "media/jellyfin", Rule: "VOLUME_PATH_CHANGED"}, // exact stack-qualified match (must not match other/jellyfin)
-			{Service: "app"},                                         // service-only matches nested/homelab/app leaf
-			{},                                                       // unvalidated empty rule must match nothing
+			{Rule: "UNPINNED_TAG", Reason: "dev stack"},
+			{Service: "web", Rule: "EXPOSED_PORT_CHANGED"},
+			{Service: "jellyfin", Rule: "ENV_DEFAULT_CHANGED"},
+			{Service: "media/jellyfin", Rule: "VOLUME_PATH_CHANGED"},
+			{Service: "other/jellyfin"}, // empty rule must never match even if unvalidated
 		},
 	}
 
-	got, suppressed := ignore.ApplySuppressions(reports)
-	if suppressed != 5 {
-		t.Fatalf("got suppressed=%d, want 5", suppressed)
+	// Default options: CRITICAL is NOT suppressed and produces a warning.
+	got, suppressed, warnings := ignore.ApplySuppressionsWithOptions(reports, ApplyOptions{})
+	if len(suppressed) != 3 {
+		t.Fatalf("got %d suppressed, want 3: %+v", len(suppressed), suppressed)
 	}
-	if len(got) != 4 {
-		t.Fatalf("expected all 4 ServiceReports retained, got %d", len(got))
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "cannot suppress CRITICAL finding VOLUME_PATH_CHANGED on media/jellyfin") {
+		t.Fatalf("expected CRITICAL block warning, got %+v", warnings)
 	}
-
-	// web, media/jellyfin, nested/homelab/app must have non-nil empty []diff.Finding{}
-	for idx := 0; idx < 3; idx++ {
-		if got[idx].Findings == nil {
-			t.Fatalf("service[%d] (%s) Findings is nil, want non-nil empty slice", idx, got[idx].Service)
-		}
-		if len(got[idx].Findings) != 0 {
-			t.Fatalf("service[%d] (%s) expected 0 findings, got %+v", idx, got[idx].Service, got[idx].Findings)
-		}
+	if len(got[1].Findings) != 1 || got[1].Findings[0].RuleID != "VOLUME_PATH_CHANGED" {
+		t.Fatalf("CRITICAL finding must remain when AllowCritical is false, got %+v", got[1].Findings)
+	}
+	if len(got[2].Findings) != 1 {
+		t.Fatalf("other/jellyfin CRITICAL must remain (no service-only wildcard), got %+v", got[2].Findings)
 	}
 
-	// other/jellyfin must retain its VOLUME_PATH_CHANGED finding
-	if len(got[3].Findings) != 1 || got[3].Findings[0].RuleID != "VOLUME_PATH_CHANGED" {
-		t.Fatalf("expected other/jellyfin finding to remain, got %+v", got[3].Findings)
+	// With AllowCritical: true, media/jellyfin CRITICAL IS suppressed (still not other/jellyfin).
+	gotAllow, suppressedAllow, warningsAllow := ignore.ApplySuppressionsWithOptions(reports, ApplyOptions{AllowCritical: true})
+	if len(suppressedAllow) != 4 {
+		t.Fatalf("with AllowCritical=true got %d suppressed, want 4: %+v", len(suppressedAllow), suppressedAllow)
 	}
+	if len(warningsAllow) != 0 {
+		t.Fatalf("unexpected warnings with AllowCritical=true: %+v", warningsAllow)
+	}
+	if len(gotAllow[1].Findings) != 0 {
+		t.Fatalf("expected media/jellyfin findings empty with AllowCritical=true, got %+v", gotAllow[1].Findings)
+	}
+}
 
-	// Caller backing slices must be unchanged.
-	if len(reports[0].Findings) != origWebLen || len(reports[1].Findings) != origMediaLen {
-		t.Fatalf("caller ServiceReport.Findings was mutated")
+func TestApplySuppressions_Expiry(t *testing.T) {
+	reports := []diff.ServiceReport{
+		{
+			Service: "web",
+			Findings: []diff.Finding{
+				{RuleID: "UNPINNED_TAG", Service: "web", Severity: diff.SeverityInfo},
+			},
+		},
 	}
-	if reports[0].Findings[0].RuleID != "UNPINNED_TAG" || reports[0].Findings[1].RuleID != "PORT_REMOVED" {
-		t.Fatalf("caller ServiceReport.Findings elements were mutated: %+v", reports[0].Findings)
+	ignore := IgnoreFile{
+		Ignore: []IgnoreRule{
+			{Service: "web", Rule: "UNPINNED_TAG", Expires: "2026-01-01"},
+		},
 	}
-
-	// Mutating returned slice must not affect caller's slice.
-	got[3].Findings[0].RuleID = "MUTATED"
-	if reports[3].Findings[0].RuleID != "VOLUME_PATH_CHANGED" {
-		t.Fatalf("mutating returned Findings mutated caller's backing slice")
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	got, suppressed, warnings := ignore.ApplySuppressionsWithOptions(reports, ApplyOptions{Now: now})
+	if len(suppressed) != 0 {
+		t.Fatalf("expired rule should not suppress, got %+v", suppressed)
+	}
+	if len(got[0].Findings) != 1 {
+		t.Fatalf("finding should remain after expiry")
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "expired on 2026-01-01") {
+		t.Fatalf("expected expiry warning, got %+v", warnings)
 	}
 }
 
@@ -290,8 +370,7 @@ func TestApplySuppressions_EmptyIgnoreAndStandaloneDiff(t *testing.T) {
 		},
 	}
 
-	// Service-scoped rule should not match standalone diff finding with empty service.
-	got, suppressed := (IgnoreFile{Ignore: []IgnoreRule{{Service: "web"}}}).ApplySuppressions(reports)
+	got, suppressed := (IgnoreFile{Ignore: []IgnoreRule{{Service: "web", Rule: "UNPINNED_TAG"}}}).ApplySuppressions(reports)
 	if suppressed != 0 {
 		t.Fatalf("expected 0 suppressed, got %d", suppressed)
 	}
@@ -302,13 +381,11 @@ func TestApplySuppressions_EmptyIgnoreAndStandaloneDiff(t *testing.T) {
 		t.Fatalf("expected non-nil empty findings slice for empty-svc, got %#v", got[1].Findings)
 	}
 
-	// Rule-only suppression DOES match standalone diff finding.
 	got, suppressed = (IgnoreFile{Ignore: []IgnoreRule{{Rule: "UNPINNED_TAG"}}}).ApplySuppressions(reports)
 	if suppressed != 1 || got[0].Findings == nil || len(got[0].Findings) != 0 {
 		t.Fatalf("expected standalone finding suppressed with non-nil empty slice, got suppressed=%d findings=%#v", suppressed, got[0].Findings)
 	}
 
-	// Mutating returned slice when no suppressions apply must not mutate caller.
 	gotNoMatch, _ := (IgnoreFile{}).ApplySuppressions(reports)
 	gotNoMatch[0].Findings[0].RuleID = "CHANGED"
 	if reports[0].Findings[0].RuleID != "UNPINNED_TAG" {

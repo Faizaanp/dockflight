@@ -1,6 +1,10 @@
 package oci
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
@@ -116,5 +120,34 @@ func TestDiskCacheDisabledAndConcurrentWrites(t *testing.T) {
 	wg.Wait()
 	if got, ok := c.GetConfig("sha256:concurrent"); !ok || len(got) == 0 {
 		t.Fatalf("expected GetConfig hit after concurrent writes, ok=%v", ok)
+	}
+}
+
+func TestDiskCacheRejectsPoisonedBlob(t *testing.T) {
+	dir := t.TempDir()
+	c := NewDiskCache(dir, false)
+
+	payload := []byte(`{"os":"linux","architecture":"amd64"}`)
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+
+	if err := c.PutVerifiedBlob("config", digest, payload); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := c.GetVerifiedBlob("config", digest); !ok || string(got) != string(payload) {
+		t.Fatalf("expected verified hit, ok=%v got=%q", ok, string(got))
+	}
+
+	// Simulate an attacker overwriting the cached file with crafted bytes.
+	poisonPath := filepath.Join(dir, "config", cacheKey(digest)+".json")
+	if err := os.WriteFile(poisonPath, []byte(`{"os":"linux","architecture":"amd64","config":{"User":"0"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, ok := c.GetVerifiedBlob("config", digest); ok || got != nil {
+		t.Fatalf("expected poisoned cache blob to be rejected, got ok=%v payload=%q", ok, string(got))
+	}
+	if _, err := os.Stat(poisonPath); !os.IsNotExist(err) {
+		t.Fatalf("expected poisoned cache file to be deleted on mismatch, stat err=%v", err)
 	}
 }

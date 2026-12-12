@@ -3,6 +3,7 @@ package oci
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -29,7 +30,7 @@ type SnapshotFetcher interface {
 }
 
 // Client fetches layer-free OCI config snapshots using a shared remote.Puller,
-// singleflight request deduplication, HEAD-first digest lookup, and an atomic disk cache.
+// singleflight request deduplication, HEAD-first digest lookup, and a hash-verified disk cache.
 type Client struct {
 	puller   *remote.Puller
 	platform diff.PlatformSpec
@@ -47,7 +48,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}
 	ua := opts.UserAgent
 	if ua == "" {
-		ua = "dockflight/v0.3.0"
+		ua = "dockflight/v0.4.0"
 	}
 	rOpts := []remote.Option{
 		remote.WithAuthFromKeychain(authn.DefaultKeychain),
@@ -79,6 +80,100 @@ func (c *Client) FetchSnapshot(ctx context.Context, rawRef string) (*diff.ImageS
 	return val.(*diff.ImageSnapshot), nil
 }
 
+func (c *Client) matchIndexPlatform(manifests []v1.Descriptor) ([]diff.PlatformSpec, *v1.Descriptor) {
+	var available []diff.PlatformSpec
+	var matched *v1.Descriptor
+	for i := range manifests {
+		m := &manifests[i]
+		if m.Platform == nil || m.Platform.OS == "unknown" || m.Platform.OS == "" {
+			continue // skip cosign/attestation manifests
+		}
+		available = append(available, diff.PlatformSpec{
+			OS: m.Platform.OS, Arch: m.Platform.Architecture, Variant: m.Platform.Variant,
+		})
+		if m.Platform.OS == c.platform.OS && m.Platform.Architecture == c.platform.Arch &&
+			(c.platform.Variant == "" || m.Platform.Variant == "" || m.Platform.Variant == c.platform.Variant) {
+			if matched == nil || (c.platform.Variant != "" && m.Platform.Variant == c.platform.Variant) {
+				matched = m
+			}
+		}
+	}
+	return available, matched
+}
+
+// tryLoadFromCache resolves rawRef strictly through SHA-256 verified cached manifests and configs.
+func (c *Client) tryLoadFromCache(rawRef, rootDigest string) (*diff.ImageSnapshot, bool) {
+	rawRoot, ok := c.cache.GetVerifiedBlob("manifest", rootDigest)
+	if !ok {
+		return nil, false
+	}
+
+	// Check if rawRoot is an OCI/Docker multi-arch index.
+	var im v1.IndexManifest
+	if err := json.Unmarshal(rawRoot, &im); err == nil && len(im.Manifests) > 0 {
+		available, matched := c.matchIndexPlatform(im.Manifests)
+		if matched == nil {
+			snap := SnapshotFromConfigFile(rawRef, &v1.ConfigFile{}, c.platform)
+			snap.IndexDigest = rootDigest
+			snap.IsMultiArch = true
+			snap.PlatformSupported = false
+			snap.AvailablePlatforms = available
+			snap.Source = "cache"
+			return snap, true
+		}
+		manifestDigest := matched.Digest.String()
+		rawPlat, okPlat := c.cache.GetVerifiedBlob("manifest", manifestDigest)
+		if !okPlat {
+			return nil, false
+		}
+		var m v1.Manifest
+		if err := json.Unmarshal(rawPlat, &m); err != nil || m.Config.Digest.Hex == "" {
+			return nil, false
+		}
+		rawCfg, okCfg := c.cache.GetVerifiedBlob("config", m.Config.Digest.String())
+		if !okCfg {
+			return nil, false
+		}
+		cf, err := v1.ParseConfigFile(bytes.NewReader(rawCfg))
+		if err != nil {
+			return nil, false
+		}
+		snap := SnapshotFromConfigFile(rawRef, cf, c.platform)
+		snap.IndexDigest = rootDigest
+		snap.ManifestDigest = manifestDigest
+		snap.IsMultiArch = true
+		snap.PlatformSupported = true
+		snap.AvailablePlatforms = available
+		snap.Source = "cache"
+		return snap, true
+	}
+
+	// Otherwise treat rawRoot as a single-arch image manifest.
+	var m v1.Manifest
+	if err := json.Unmarshal(rawRoot, &m); err != nil || m.Config.Digest.Hex == "" {
+		return nil, false
+	}
+	rawCfg, okCfg := c.cache.GetVerifiedBlob("config", m.Config.Digest.String())
+	if !okCfg {
+		return nil, false
+	}
+	cf, err := v1.ParseConfigFile(bytes.NewReader(rawCfg))
+	if err != nil {
+		return nil, false
+	}
+	avail := []diff.PlatformSpec{{OS: cf.OS, Arch: cf.Architecture, Variant: cf.Variant}}
+	supported := cf.OS == c.platform.OS && cf.Architecture == c.platform.Arch &&
+		(c.platform.Variant == "" || cf.Variant == "" || cf.Variant == c.platform.Variant)
+	snap := SnapshotFromConfigFile(rawRef, cf, c.platform)
+	snap.IndexDigest = rootDigest
+	snap.ManifestDigest = rootDigest
+	snap.IsMultiArch = false
+	snap.PlatformSupported = supported
+	snap.AvailablePlatforms = avail
+	snap.Source = "cache"
+	return snap, true
+}
+
 func (c *Client) fetchOnce(ctx context.Context, rawRef string) (*diff.ImageSnapshot, error) {
 	ref, err := name.ParseReference(rawRef)
 	if err != nil {
@@ -101,30 +196,9 @@ func (c *Client) fetchOnce(ctx context.Context, rawRef string) (*diff.ImageSnaps
 		rootDigest = headDesc.Digest.String()
 	}
 
-	// Check immutable content-addressed cache first!
-	if idxRes, ok := c.cache.GetIndex(rootDigest, c.platform); ok {
-		if !idxRes.PlatformSupported {
-			snap := SnapshotFromConfigFile(rawRef, &v1.ConfigFile{}, c.platform)
-			snap.IndexDigest = rootDigest
-			snap.IsMultiArch = idxRes.IsMultiArch
-			snap.PlatformSupported = false
-			snap.AvailablePlatforms = idxRes.Available
-			snap.Source = "cache"
-			return snap, nil
-		}
-		if rawCfg, okCfg := c.cache.GetConfig(idxRes.ManifestDigest); okCfg {
-			cf, parseErr := v1.ParseConfigFile(bytes.NewReader(rawCfg))
-			if parseErr == nil {
-				snap := SnapshotFromConfigFile(rawRef, cf, c.platform)
-				snap.IndexDigest = rootDigest
-				snap.ManifestDigest = idxRes.ManifestDigest
-				snap.IsMultiArch = idxRes.IsMultiArch
-				snap.PlatformSupported = true
-				snap.AvailablePlatforms = idxRes.Available
-				snap.Source = "cache"
-				return snap, nil
-			}
-		}
+	// Check SHA-256 verified content-addressed cache first!
+	if snap, ok := c.tryLoadFromCache(rawRef, rootDigest); ok {
+		return snap, nil
 	}
 
 	if gotDesc == nil {
@@ -132,6 +206,10 @@ func (c *Client) fetchOnce(ctx context.Context, rawRef string) (*diff.ImageSnaps
 		if err != nil {
 			return nil, FormatRegistryError(rawRef, ref, err)
 		}
+	}
+
+	if len(gotDesc.Manifest) > 0 {
+		_ = c.cache.PutVerifiedBlob("manifest", rootDigest, gotDesc.Manifest)
 	}
 
 	if gotDesc.MediaType.IsIndex() {
@@ -143,27 +221,8 @@ func (c *Client) fetchOnce(ctx context.Context, rawRef string) (*diff.ImageSnaps
 		if err != nil {
 			return nil, FormatRegistryError(rawRef, ref, err)
 		}
-		var available []diff.PlatformSpec
-		var matched *v1.Descriptor
-		for i := range im.Manifests {
-			m := &im.Manifests[i]
-			if m.Platform == nil || m.Platform.OS == "unknown" || m.Platform.OS == "" {
-				continue // skip cosign/attestation manifests
-			}
-			available = append(available, diff.PlatformSpec{
-				OS: m.Platform.OS, Arch: m.Platform.Architecture, Variant: m.Platform.Variant,
-			})
-			if m.Platform.OS == c.platform.OS && m.Platform.Architecture == c.platform.Arch &&
-				(c.platform.Variant == "" || m.Platform.Variant == "" || m.Platform.Variant == c.platform.Variant) {
-				if matched == nil || (c.platform.Variant != "" && m.Platform.Variant == c.platform.Variant) {
-					matched = m
-				}
-			}
-		}
+		available, matched := c.matchIndexPlatform(im.Manifests)
 		if matched == nil {
-			_ = c.cache.PutIndex(rootDigest, c.platform, CachedIndexResolution{
-				IsMultiArch: true, PlatformSupported: false, Available: available,
-			})
 			snap := SnapshotFromConfigFile(rawRef, &v1.ConfigFile{}, c.platform)
 			snap.IndexDigest = rootDigest
 			snap.IsMultiArch = true
@@ -175,6 +234,9 @@ func (c *Client) fetchOnce(ctx context.Context, rawRef string) (*diff.ImageSnaps
 		img, err := idx.Image(matched.Digest)
 		if err != nil {
 			return nil, FormatRegistryError(rawRef, ref, err)
+		}
+		if rawPlat, mErr := img.RawManifest(); mErr == nil && len(rawPlat) > 0 {
+			_ = c.cache.PutVerifiedBlob("manifest", matched.Digest.String(), rawPlat)
 		}
 		return c.finalizeImage(rawRef, ref, rootDigest, matched.Digest.String(), true, available, img)
 	}
@@ -200,10 +262,10 @@ func (c *Client) finalizeImage(rawRef string, ref name.Reference, rootDigest, ma
 	}
 	supported := cf.OS == c.platform.OS && cf.Architecture == c.platform.Arch &&
 		(c.platform.Variant == "" || cf.Variant == "" || cf.Variant == c.platform.Variant)
-	_ = c.cache.PutIndex(rootDigest, c.platform, CachedIndexResolution{
-		IsMultiArch: isMulti, ManifestDigest: manifestDigest, PlatformSupported: supported, Available: avail,
-	})
-	_ = c.cache.PutConfig(manifestDigest, rawCfg)
+
+	if cfgHash, hErr := img.ConfigName(); hErr == nil {
+		_ = c.cache.PutVerifiedBlob("config", cfgHash.String(), rawCfg)
+	}
 
 	snap := SnapshotFromConfigFile(rawRef, cf, c.platform)
 	snap.IndexDigest = rootDigest

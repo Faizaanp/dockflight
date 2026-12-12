@@ -204,6 +204,8 @@ func normSignal(s string) string {
 		return "SIGALRM"
 	case "15", "TERM":
 		return "SIGTERM"
+	case "16", "STKFLT":
+		return "SIGSTKFLT"
 	case "17", "CHLD", "CLD":
 		return "SIGCHLD"
 	case "18", "CONT":

@@ -4,9 +4,9 @@
     - nextcloud
   trigger: skipped_major
   severity: CRITICAL
-  summary: Nextcloud forbids skipping major versions during upgrade
-  impact: Jumping more than one Nextcloud major release (e.g. 28 -> 30) causes the updater to refuse startup and can leave database migrations inconsistent.
-  fix: Upgrade one major release at a time (e.g. 28 -> 29 -> 30), allowing each release to complete its migrations before advancing.
+  summary: Nextcloud forbids skipping major versions or downgrading across majors
+  impact: Jumping more than one Nextcloud major release (e.g. 28 -> 30) or downgrading across majors (e.g. 30 -> 28) causes the updater to refuse startup and can leave database migrations inconsistent.
+  fix: Upgrade one major release at a time (e.g. 28 -> 29 -> 30), allowing each release to complete its migrations before advancing; restore from backup instead of downgrading.
 
 - id: KB_TRAEFIK_V2_TO_V3
   repositories:
@@ -23,26 +23,30 @@
 - id: KB_POSTGRES_PGVECTOR_IMMICH
   repositories:
     - immich-app/immich-server
-  trigger: major_transition
+  trigger: minor_transition
   from_major: 1
-  to_major: 2
+  from_minor: 132
+  to_major: 1
+  to_minor: 133
   severity: HIGH
-  summary: Immich v2 requires VectorChord Postgres extension migration
-  impact: Immich v2 replaces pgvecto.rs with VectorChord; upgrading immich-server without migrating the Postgres vector image/extension breaks startup and vector search.
-  fix: Follow the Immich v2 database migration guide to switch your Postgres container to a VectorChord-enabled image and back up data first.
+  summary: Immich v1.133.0+ requires VectorChord Postgres extension migration
+  impact: Immich v1.133.0 replaced pgvecto.rs with VectorChord; upgrading immich-server from <1.133.0 without migrating the Postgres vector image/extension breaks startup and vector search.
+  fix: Follow the Immich VectorChord database migration guide to switch your Postgres container to a VectorChord-enabled image and back up data first.
 
 - id: KB_AUTHENTIK_REDIS_REMOVAL
   repositories:
     - goauthentik/server
     - beryju/authentik
-  trigger: major_transition
-  from_major: 2024
+  trigger: minor_transition
+  from_major: 2025
+  from_minor: 9
   to_major: 2025
+  to_minor: 10
   allow_calver: true
   severity: HIGH
-  summary: Authentik 2025.10+ removed external Redis dependency and changed worker/config expectations
-  impact: Legacy Redis environment variables (`AUTHENTIK_REDIS__*`) and outdated worker service configurations can fail validation or misbehave after upgrading from 2024.x.
-  fix: Review the Authentik 2025.x release notes, remove obsolete Redis service/env configuration when targeting 2025.10+, and update Compose worker settings.
+  summary: Authentik 2025.10+ removed the external Redis dependency
+  impact: Authentik 2025.10 moved caching/sessions into PostgreSQL and removed Redis; legacy `AUTHENTIK_REDIS__*` settings and outdated Compose dependencies may fail validation or leave unused services behind.
+  fix: Review the Authentik 2025.10 release notes, remove obsolete Redis service and `AUTHENTIK_REDIS__*` environment variables, and verify PostgreSQL connection settings.
 
 - id: KB_AUTHELIA_V4_38_CONFIG
   repositories:
@@ -52,10 +56,10 @@
   from_minor: 37
   to_major: 4
   to_minor: 38
-  severity: HIGH
-  summary: Authelia 4.38+ removed or renamed YAML and environment configuration keys
-  impact: Deprecated keys under `notifier.smtp`, `session`, and `storage` cause Authelia 4.38+ to abort startup on strict schema validation.
-  fix: Run `authelia config validate` against your configuration and migrate renamed keys (`notifier.smtp.address`, `session.cookies`, `storage.*`) per the 4.38 migration notes.
+  severity: MEDIUM
+  summary: Authelia 4.38+ deprecated legacy YAML and environment configuration keys (removed in v5)
+  impact: Legacy keys under `notifier.smtp`, `session`, and `storage` emit deprecation warnings in Authelia 4.38+ and are scheduled for removal in v5; some strict schema changes also affect custom templates.
+  fix: Run `authelia config validate` against your configuration and migrate deprecated keys (`notifier.smtp.address`, `session.cookies`, `storage.*`) ahead of v5.
 
 - id: KB_KEYCLOAK_QUARKUS_HOSTNAME
   repositories:
@@ -76,9 +80,9 @@
   from_major: 1
   to_major: 2
   severity: HIGH
-  summary: Paperless-ngx v2+ requires Redis 7+ and updated PAPERLESS_REDIS broker config
-  impact: Upgrading from Paperless-ngx v1 to v2 against an older Redis instance or legacy broker settings causes task-queue and consumer failures.
-  fix: Upgrade the paired Redis service to Redis 7+ and verify `PAPERLESS_REDIS` uses a valid `redis://` URL.
+  summary: Paperless-ngx v2+ changed environment/broker config and dropped ARMv7 support
+  impact: Upgrading from Paperless-ngx v1 to v2 introduces breaking environment variable renames, stricter `PAPERLESS_REDIS` broker URL parsing (Redis 6+ supported), and drops `linux/arm/v7` builds.
+  fix: Review the Paperless-ngx v2 migration notes, update renamed environment variables and `PAPERLESS_REDIS` URLs, and verify your host architecture is supported.
 
 - id: KB_GITEA_ROOTLESS_PATHS
   repositories:

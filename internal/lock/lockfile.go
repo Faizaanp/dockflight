@@ -1,6 +1,7 @@
 package lock
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,6 +95,9 @@ func Read(path string) (File, error) {
 	}); err != nil {
 		return File{}, err
 	}
+
+	// Strip optional UTF-8 BOM so lockfiles edited on Windows parse cleanly.
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 
 	var f File
 	if err := json.Unmarshal(b, &f); err != nil {

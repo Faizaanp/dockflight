@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/faizaanp/dockflight/internal/diff"
 	"github.com/faizaanp/dockflight/internal/lock"
 	"github.com/faizaanp/dockflight/internal/oci"
+	"github.com/faizaanp/dockflight/internal/output"
 	"github.com/spf13/cobra"
 )
 
@@ -27,6 +29,9 @@ func newLockCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 		Short: "Pin current Compose service image digests to dockflight.lock",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := output.ValidateFormat(gf.Format); err != nil {
+				return err
+			}
 			if gf.Timeout < 0 {
 				return fmt.Errorf("invalid --timeout %s: must be >= 0", gf.Timeout)
 			}
@@ -98,6 +103,11 @@ func newLockCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			if strings.EqualFold(strings.TrimSpace(gf.Format), "json") {
+				enc := json.NewEncoder(stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(lf)
+			}
 			fmt.Fprintf(stdout, "Locked %d service(s) for %s -> %s\n", len(lockedServices), platStr, resolvedLockPath)
 			return nil
 		},

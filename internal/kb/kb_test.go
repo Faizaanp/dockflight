@@ -1,6 +1,8 @@
 package kb
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -97,9 +99,12 @@ func TestAll10SeededRulesPositiveAndNegative(t *testing.T) {
 			newSnap: snap("nextcloud:29", "library/nextcloud", "29"),
 		},
 		{
-			name:    "nextcloud downgrade 30 to 28 does not trigger",
-			oldSnap: snap("nextcloud:30", "library/nextcloud", "30"),
-			newSnap: snap("nextcloud:28", "library/nextcloud", "28"),
+			name:         "nextcloud downgrade 30 to 28 triggers critical",
+			oldSnap:      snap("nextcloud:30", "library/nextcloud", "30"),
+			newSnap:      snap("nextcloud:28", "library/nextcloud", "28"),
+			wantRuleID:   "KB_NEXTCLOUD_SKIPPED_MAJOR",
+			wantSeverity: diff.SeverityCritical,
+			wantEvidence: "downgrade 30 -> 28",
 		},
 
 		// 2. KB_TRAEFIK_V2_TO_V3
@@ -130,24 +135,37 @@ func TestAll10SeededRulesPositiveAndNegative(t *testing.T) {
 			newSnap: snap("traefik:v3.1.0", "library/traefik", "v3.1.0"),
 		},
 
-		// 3. KB_POSTGRES_PGVECTOR_IMMICH
+		// 3. KB_POSTGRES_PGVECTOR_IMMICH (landed in v1.133.0)
 		{
-			name:         "immich v1 to v2 with registry prefix triggers high",
-			oldSnap:      snap("ghcr.io/immich-app/immich-server:v1.135.0", "ghcr.io/immich-app/immich-server", "v1.135.0"),
+			name:         "immich v1.132 to v1.133 triggers high",
+			oldSnap:      snap("ghcr.io/immich-app/immich-server:v1.132.3", "ghcr.io/immich-app/immich-server", "v1.132.3"),
+			newSnap:      snap("ghcr.io/immich-app/immich-server:v1.133.0", "ghcr.io/immich-app/immich-server", "v1.133.0"),
+			spec:         &diff.ServiceSpec{Name: "immich"},
+			wantRuleID:   "KB_POSTGRES_PGVECTOR_IMMICH",
+			wantSeverity: diff.SeverityHigh,
+		},
+		{
+			name:         "immich v1.110 to v2.0 triggers high",
+			oldSnap:      snap("ghcr.io/immich-app/immich-server:v1.110.0", "ghcr.io/immich-app/immich-server", "v1.110.0"),
 			newSnap:      snap("ghcr.io/immich-app/immich-server:v2.0.0", "ghcr.io/immich-app/immich-server", "v2.0.0"),
 			spec:         &diff.ServiceSpec{Name: "immich"},
 			wantRuleID:   "KB_POSTGRES_PGVECTOR_IMMICH",
 			wantSeverity: diff.SeverityHigh,
 		},
 		{
-			name:    "immich v1.130 to v1.135 does not trigger",
+			name:    "immich v1.135 to v2.0 does not trigger (already on VectorChord)",
+			oldSnap: snap("ghcr.io/immich-app/immich-server:v1.135.0", "immich-app/immich-server", "v1.135.0"),
+			newSnap: snap("ghcr.io/immich-app/immich-server:v2.0.0", "immich-app/immich-server", "v2.0.0"),
+		},
+		{
+			name:    "immich v1.130 to v1.132 does not trigger",
 			oldSnap: snap("ghcr.io/immich-app/immich-server:v1.130.0", "immich-app/immich-server", "v1.130.0"),
-			newSnap: snap("ghcr.io/immich-app/immich-server:v1.135.0", "immich-app/immich-server", "v1.135.0"),
+			newSnap: snap("ghcr.io/immich-app/immich-server:v1.132.3", "immich-app/immich-server", "v1.132.3"),
 		},
 
-		// 4. KB_AUTHENTIK_REDIS_REMOVAL (CalVer)
+		// 4. KB_AUTHENTIK_REDIS_REMOVAL (CalVer 2025.10)
 		{
-			name:         "authentik calver 2024 to 2025 triggers high",
+			name:         "authentik calver 2024.12 to 2025.10 triggers high",
 			oldSnap:      snap("ghcr.io/goauthentik/server:2024.12.2", "ghcr.io/goauthentik/server", "2024.12.2"),
 			newSnap:      snap("ghcr.io/goauthentik/server:2025.10.0", "ghcr.io/goauthentik/server", "2025.10.0"),
 			spec:         &diff.ServiceSpec{Name: "authentik"},
@@ -156,39 +174,47 @@ func TestAll10SeededRulesPositiveAndNegative(t *testing.T) {
 			wantEvidence: "2024.12.2 -> 2025.10.0",
 		},
 		{
-			name:         "authentik beryju repo 2024 to 2025 triggers high",
+			name:         "authentik beryju repo 2024 to 2025.10 triggers high",
 			oldSnap:      snap("beryju/authentik:2024.8.0", "beryju/authentik", "2024.8.0"),
 			newSnap:      snap("beryju/authentik:2025.10.1", "beryju/authentik", "2025.10.1"),
 			wantRuleID:   "KB_AUTHENTIK_REDIS_REMOVAL",
 			wantSeverity: diff.SeverityHigh,
 		},
 		{
+			name:         "authentik 2025.8 to 2025.10 triggers high",
+			oldSnap:      snap("ghcr.io/goauthentik/server:2025.8.0", "goauthentik/server", "2025.8.0"),
+			newSnap:      snap("ghcr.io/goauthentik/server:2025.10.0", "goauthentik/server", "2025.10.0"),
+			wantRuleID:   "KB_AUTHENTIK_REDIS_REMOVAL",
+			wantSeverity: diff.SeverityHigh,
+			wantEvidence: "2025.8.0 -> 2025.10.0",
+		},
+		{
+			name:    "authentik 2024.12 to 2025.2 does not trigger (Redis still required)",
+			oldSnap: snap("ghcr.io/goauthentik/server:2024.12.2", "goauthentik/server", "2024.12.2"),
+			newSnap: snap("ghcr.io/goauthentik/server:2025.2.0", "goauthentik/server", "2025.2.0"),
+		},
+		{
 			name:    "authentik 2024.8 to 2024.12 does not trigger",
 			oldSnap: snap("ghcr.io/goauthentik/server:2024.8.0", "goauthentik/server", "2024.8.0"),
 			newSnap: snap("ghcr.io/goauthentik/server:2024.12.2", "goauthentik/server", "2024.12.2"),
 		},
-		{
-			name:    "authentik 2025.8 to 2025.10 does not trigger",
-			oldSnap: snap("ghcr.io/goauthentik/server:2025.8.0", "goauthentik/server", "2025.8.0"),
-			newSnap: snap("ghcr.io/goauthentik/server:2025.10.0", "goauthentik/server", "2025.10.0"),
-		},
 
-		// 5. KB_AUTHELIA_V4_38_CONFIG (minor_transition)
+		// 5. KB_AUTHELIA_V4_38_CONFIG (minor_transition, deprecation -> MEDIUM)
 		{
-			name:         "authelia 4.37 to 4.38 triggers high",
+			name:         "authelia 4.37 to 4.38 triggers medium deprecation",
 			oldSnap:      snap("authelia/authelia:4.37.5", "authelia/authelia", "4.37.5"),
 			newSnap:      snap("authelia/authelia:4.38.0", "authelia/authelia", "4.38.0"),
 			spec:         &diff.ServiceSpec{Name: "authelia"},
 			wantRuleID:   "KB_AUTHELIA_V4_38_CONFIG",
-			wantSeverity: diff.SeverityHigh,
+			wantSeverity: diff.SeverityMedium,
 			wantEvidence: "4.37.5 -> 4.38.0",
 		},
 		{
-			name:         "authelia 4.36 to 4.39 triggers high",
+			name:         "authelia 4.36 to 4.39 triggers medium deprecation",
 			oldSnap:      snap("authelia/authelia:4.36.0", "authelia/authelia", "4.36.0"),
 			newSnap:      snap("authelia/authelia:4.39.0", "authelia/authelia", "4.39.0"),
 			wantRuleID:   "KB_AUTHELIA_V4_38_CONFIG",
-			wantSeverity: diff.SeverityHigh,
+			wantSeverity: diff.SeverityMedium,
 		},
 		{
 			name:    "authelia 4.38 to 4.39 does not trigger",
@@ -453,5 +479,90 @@ func TestNilSafety(t *testing.T) {
 	}
 	if got := eng.Evaluate(snap("a:1", "a", "1"), nil, nil); got != nil {
 		t.Fatalf("expected nil on nil newSnap, got %+v", got)
+	}
+}
+
+func TestAllKBRulesHaveDocsFiles(t *testing.T) {
+	eng, err := LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded failed: %v", err)
+	}
+	for _, r := range eng.Rules() {
+		docPath := filepath.Join("..", "..", "docs", "rules", r.ID+".md")
+		info, err := os.Stat(docPath)
+		if err != nil {
+			t.Errorf("missing docs file for KB rule %s at %s: %v", r.ID, docPath, err)
+			continue
+		}
+		if info.Size() == 0 {
+			t.Errorf("docs file for KB rule %s is empty", r.ID)
+		}
+	}
+}
+
+func TestKBBlindSpots_FloatingTagsMirrorsAndDigestRootless(t *testing.T) {
+	eng, err := LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded failed: %v", err)
+	}
+
+	t.Run("mariadb lts floating tag resolved via MARIADB_VERSION env", func(t *testing.T) {
+		oldS := &diff.ImageSnapshot{
+			Ref: "mariadb:lts", Repository: "library/mariadb", Tag: "lts", PlatformSupported: true,
+			Env: map[string]string{"MARIADB_VERSION": "1:10.11.8+maria~ubu2204"},
+		}
+		newS := &diff.ImageSnapshot{
+			Ref: "mariadb:lts", Repository: "library/mariadb", Tag: "lts", PlatformSupported: true,
+			Env: map[string]string{"MARIADB_VERSION": "1:11.4.2+maria~ubu2404"},
+		}
+		findings := eng.Evaluate(oldS, newS, &diff.ServiceSpec{Name: "db"})
+		if len(findings) != 1 || findings[0].RuleID != "KB_MARIADB_AUTO_UPGRADE" {
+			t.Fatalf("expected KB_MARIADB_AUTO_UPGRADE for mariadb:lts, got %+v", findings)
+		}
+	})
+
+	t.Run("nextcloud latest floating tag resolved via NEXTCLOUD_VERSION env", func(t *testing.T) {
+		oldS := &diff.ImageSnapshot{
+			Ref: "nextcloud:latest", Repository: "library/nextcloud", Tag: "latest", PlatformSupported: true,
+			Env: map[string]string{"NEXTCLOUD_VERSION": "28.0.1"},
+		}
+		newS := &diff.ImageSnapshot{
+			Ref: "nextcloud:latest", Repository: "library/nextcloud", Tag: "latest", PlatformSupported: true,
+			Env: map[string]string{"NEXTCLOUD_VERSION": "30.0.0"},
+		}
+		findings := eng.Evaluate(oldS, newS, nil)
+		if len(findings) != 1 || findings[0].RuleID != "KB_NEXTCLOUD_SKIPPED_MAJOR" {
+			t.Fatalf("expected KB_NEXTCLOUD_SKIPPED_MAJOR for nextcloud:latest, got %+v", findings)
+		}
+	})
+
+	t.Run("registry mirrored repo matches KB rule", func(t *testing.T) {
+		oldS := snap("myregistry.local/mirror/library/mariadb:10.11", "myregistry.local/mirror/library/mariadb", "10.11")
+		newS := snap("myregistry.local/mirror/library/mariadb:11.4", "myregistry.local/mirror/library/mariadb", "11.4")
+		findings := eng.Evaluate(oldS, newS, nil)
+		if len(findings) != 1 || findings[0].RuleID != "KB_MARIADB_AUTO_UPGRADE" {
+			t.Fatalf("expected KB_MARIADB_AUTO_UPGRADE on mirrored repo, got %+v", findings)
+		}
+	})
+
+	t.Run("gitea digest-pinned rootless detected via config", func(t *testing.T) {
+		oldS := snap("gitea/gitea:1.22.0", "gitea/gitea", "1.22.0")
+		newS := &diff.ImageSnapshot{
+			Ref: "gitea/gitea@sha256:abc", Repository: "gitea/gitea", Tag: "", PlatformSupported: true,
+			Volumes: map[string]bool{"/var/lib/gitea": true},
+		}
+		findings := eng.Evaluate(oldS, newS, nil)
+		if len(findings) != 1 || findings[0].RuleID != "KB_GITEA_ROOTLESS_PATHS" {
+			t.Fatalf("expected KB_GITEA_ROOTLESS_PATHS for digest-pinned rootless gitea, got %+v", findings)
+		}
+	})
+}
+
+func TestValidateRuleStrict(t *testing.T) {
+	if err := validateRule(Rule{ID: "bad-id!", Repositories: []string{"a/b"}, Trigger: "skipped_major", Severity: "HIGH", Summary: "s", Impact: "i", Fix: "f"}); err == nil {
+		t.Fatalf("expected invalid charset error")
+	}
+	if err := validateRule(Rule{ID: "KB_EMPTY_TEXT", Repositories: []string{"a/b"}, Trigger: "skipped_major", Severity: "HIGH"}); err == nil {
+		t.Fatalf("expected empty summary/impact/fix error")
 	}
 }

@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -244,4 +245,62 @@ func TestEvalBaseOSShift(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("notalpine substring does not classify as alpine", func(t *testing.T) {
+		got := classifyBaseOS(baseSnap("org/app:1.0-notalpine", "org/app", "1.0-notalpine"))
+		if got != "" {
+			t.Fatalf("notalpine should not classify as any OS, got %q", got)
+		}
+	})
+
+	t.Run("compose-level CMD-SHELL healthcheck escalates BASE_OS_SHIFT to MEDIUM", func(t *testing.T) {
+		oldS := baseSnap("org/app:1.0-bookworm", "org/app", "1.0-bookworm")
+		newS := baseSnap("org/app:1.1-alpine", "org/app", "1.1-alpine")
+		spec := &ServiceSpec{Name: "app", HasComposeShellHealthcheck: true}
+		findings := Evaluate(oldS, newS, spec)
+		var found *Finding
+		for i := range findings {
+			if findings[i].RuleID == "BASE_OS_SHIFT" {
+				found = &findings[i]
+				break
+			}
+		}
+		if found == nil || found.Severity != SeverityMedium {
+			t.Fatalf("expected MEDIUM BASE_OS_SHIFT for Compose CMD-SHELL healthcheck, got %+v", findings)
+		}
+	})
+}
+
+func TestBuildMarkerNoiseAndAmplificationCap(t *testing.T) {
+	for _, ignored := range []string{"PHP_URL", "PHP_ASC_URL", "PYTHON_GET_PIP_URL", "MYSQL_MAJOR", "MONGO_MAJOR", "DOCKER_PG_LLVM_DEPS", "SOURCE_DATE_EPOCH"} {
+		if !isIgnoredEnvKey(ignored) {
+			t.Errorf("expected %s to be ignored as build marker", ignored)
+		}
+	}
+	for _, kept := range []string{"SOURCE_PATH", "SOURCE_DIR", "APP_URL"} {
+		if isIgnoredEnvKey(kept) {
+			t.Errorf("expected %s NOT to be ignored", kept)
+		}
+	}
+
+	// Hostile image with 200 changed ENV vars must be capped at MaxFindingsPerRule + 1 summary finding.
+	oldEnv := make(map[string]string, 200)
+	newEnv := make(map[string]string, 200)
+	for i := 0; i < 200; i++ {
+		k := fmt.Sprintf("APP_OPT_%03d", i)
+		oldEnv[k] = "old"
+		newEnv[k] = "new"
+	}
+	oldS := &ImageSnapshot{Ref: "org/app:1", Repository: "org/app", Tag: "1", IndexDigest: "sha256:1", PlatformSupported: true, Env: oldEnv}
+	newS := &ImageSnapshot{Ref: "org/app:2", Repository: "org/app", Tag: "2", IndexDigest: "sha256:2", PlatformSupported: true, Env: newEnv}
+	findings := Evaluate(oldS, newS, &ServiceSpec{Name: "app"})
+	envChanged := 0
+	for _, f := range findings {
+		if f.RuleID == "ENV_DEFAULT_CHANGED" {
+			envChanged++
+		}
+	}
+	if envChanged != MaxFindingsPerRule+1 {
+		t.Fatalf("expected %d ENV_DEFAULT_CHANGED findings (cap + summary), got %d", MaxFindingsPerRule+1, envChanged)
+	}
 }

@@ -45,7 +45,7 @@ func NewCLIInspector(bin string, fn ExecFunc) *CLIInspector {
 			cmd.Stderr = &stderr
 			out, err := cmd.Output()
 			if err != nil {
-				errMsg := strings.TrimSpace(stderr.String())
+				errMsg := oci.SanitizeLogValue(stderr.String(), 512)
 				if errMsg != "" {
 					return nil, fmt.Errorf("%w: %s", err, errMsg)
 				}
@@ -71,17 +71,18 @@ type inspectPayload struct {
 // InspectLocalImage runs `<bin> image inspect <rawRef>` and converts the output
 // into a normalized diff.ImageSnapshot with Source set to "daemon".
 func (i *CLIInspector) InspectLocalImage(ctx context.Context, rawRef string, target diff.PlatformSpec) (*diff.ImageSnapshot, error) {
-	out, err := i.exec(ctx, i.bin, "image", "inspect", rawRef)
+	safeRef := oci.SanitizeLogValue(rawRef, 256)
+	out, err := i.exec(ctx, i.bin, "image", "inspect", "--", rawRef)
 	if err != nil {
-		return nil, fmt.Errorf("%s image inspect %q failed: %w", i.bin, rawRef, err)
+		return nil, fmt.Errorf("%s image inspect %q failed: %w", i.bin, safeRef, err)
 	}
 
 	var items []inspectPayload
 	if err := json.Unmarshal(out, &items); err != nil {
-		return nil, fmt.Errorf("failed to parse %s inspect JSON for %q: %w", i.bin, rawRef, err)
+		return nil, fmt.Errorf("failed to parse %s inspect JSON for %q: %w", i.bin, safeRef, err)
 	}
 	if len(items) == 0 {
-		return nil, fmt.Errorf("%s image inspect %q returned empty result", i.bin, rawRef)
+		return nil, fmt.Errorf("%s image inspect %q returned empty result", i.bin, safeRef)
 	}
 
 	it := items[0]

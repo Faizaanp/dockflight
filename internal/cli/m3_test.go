@@ -542,10 +542,10 @@ func TestM3AcceptanceCheckDaemonMode(t *testing.T) {
 	// Use real daemon.CLIInspector with mock ExecFunc to verify JSON parsing + CLI wiring end-to-end.
 	newDaemonInspector = func(bin string) daemon.Inspector {
 		return daemon.NewCLIInspector(bin, func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			if len(args) != 3 || args[0] != "image" || args[1] != "inspect" {
+			if len(args) != 4 || args[0] != "image" || args[1] != "inspect" || args[2] != "--" {
 				return nil, fmt.Errorf("unexpected inspect args: %v", args)
 			}
-			ref := args[2]
+			ref := args[3]
 			if strings.Contains(ref, "org/web:latest") {
 				return []byte(`[{
 					"Id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
