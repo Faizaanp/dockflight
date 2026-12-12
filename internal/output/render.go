@@ -11,10 +11,10 @@ import (
 // ValidateFormat checks whether format is supported before performing any I/O.
 func ValidateFormat(format string) error {
 	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "", "table", "json", "markdown", "md":
+	case "", "table", "json", "markdown", "md", "sarif":
 		return nil
 	default:
-		return fmt.Errorf("unsupported --format %q: expected table, json, or markdown", format)
+		return fmt.Errorf("unsupported --format %q: expected table, json, markdown, or sarif", format)
 	}
 }
 
@@ -61,7 +61,7 @@ func sanitizeMarkdownCode(s string) string {
 	return s
 }
 
-// Render formats report into w using the requested format ("table", "json", or "markdown").
+// Render formats report into w using the requested format ("table", "json", "markdown", or "sarif").
 // It ensures the mandatory scope-honesty footer is always populated.
 func Render(w io.Writer, format string, report diff.Report, color bool) error {
 	if err := ValidateFormat(format); err != nil {
@@ -77,8 +77,10 @@ func Render(w io.Writer, format string, report diff.Report, color bool) error {
 		return renderJSON(w, report)
 	case "markdown", "md":
 		return renderMarkdown(w, report)
+	case "sarif":
+		return renderSARIF(w, report)
 	default:
-		return fmt.Errorf("unsupported --format %q: expected table, json, or markdown", format)
+		return fmt.Errorf("unsupported --format %q: expected table, json, markdown, or sarif", format)
 	}
 }
 
