@@ -35,6 +35,9 @@ func Evaluate(oldSnap, newSnap *ImageSnapshot, spec *ServiceSpec) []Finding {
 	} else {
 		findings = evaluateComposeRules(oldSnap, newSnap, spec)
 	}
+	if f, ok := evalBaseOSShift(oldSnap, newSnap, spec); ok {
+		findings = append(findings, f)
+	}
 
 	// Sort deterministically: highest severity first, then RuleID, then Summary.
 	sort.SliceStable(findings, func(i, j int) bool {

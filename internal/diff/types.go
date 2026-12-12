@@ -156,12 +156,13 @@ type Finding struct {
 
 // ServiceReport groups the check result for one service (or standalone diff pair).
 type ServiceReport struct {
-	Service  string    `json:"service,omitempty"`
-	OldRef   string    `json:"old_ref"`
-	OldSrc   string    `json:"old_source"`
-	NewRef   string    `json:"new_ref"`
-	NewSrc   string    `json:"new_source"`
-	Findings []Finding `json:"findings"`
+	Service     string    `json:"service,omitempty"`
+	ComposeFile string    `json:"compose_file,omitempty"`
+	OldRef      string    `json:"old_ref"`
+	OldSrc      string    `json:"old_source"`
+	NewRef      string    `json:"new_ref"`
+	NewSrc      string    `json:"new_source"`
+	Findings    []Finding `json:"findings"`
 }
 
 // Report is the top-level structure consumed by all output formatters.
