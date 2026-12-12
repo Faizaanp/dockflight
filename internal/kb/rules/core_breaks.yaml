@@ -1,0 +1,115 @@
+- id: KB_NEXTCLOUD_SKIPPED_MAJOR
+  repositories:
+    - library/nextcloud
+    - nextcloud
+  trigger: skipped_major
+  severity: CRITICAL
+  summary: Nextcloud forbids skipping major versions during upgrade
+  impact: Jumping more than one Nextcloud major release (e.g. 28 -> 30) causes the updater to refuse startup and can leave database migrations inconsistent.
+  fix: Upgrade one major release at a time (e.g. 28 -> 29 -> 30), allowing each release to complete its migrations before advancing.
+
+- id: KB_TRAEFIK_V2_TO_V3
+  repositories:
+    - library/traefik
+    - traefik
+  trigger: major_transition
+  from_major: 2
+  to_major: 3
+  severity: HIGH
+  summary: Traefik v3 removed v2 router matcher syntax such as Host(`a`, `b`)
+  impact: Multi-argument router rules and deprecated v2 middleware/TLS options fail to load in Traefik v3 unless migrated or compatibility mode is enabled.
+  fix: Rewrite v2 matchers to v3 syntax (e.g. Host(`a`) || Host(`b`)) or temporarily set `--core.defaultRuleSyntax=v2` while migrating.
+
+- id: KB_POSTGRES_PGVECTOR_IMMICH
+  repositories:
+    - immich-app/immich-server
+  trigger: major_transition
+  from_major: 1
+  to_major: 2
+  severity: HIGH
+  summary: Immich v2 requires VectorChord Postgres extension migration
+  impact: Immich v2 replaces pgvecto.rs with VectorChord; upgrading immich-server without migrating the Postgres vector image/extension breaks startup and vector search.
+  fix: Follow the Immich v2 database migration guide to switch your Postgres container to a VectorChord-enabled image and back up data first.
+
+- id: KB_AUTHENTIK_REDIS_REMOVAL
+  repositories:
+    - goauthentik/server
+    - beryju/authentik
+  trigger: major_transition
+  from_major: 2024
+  to_major: 2025
+  allow_calver: true
+  severity: HIGH
+  summary: Authentik 2025.10+ removed external Redis dependency and changed worker/config expectations
+  impact: Legacy Redis environment variables (`AUTHENTIK_REDIS__*`) and outdated worker service configurations can fail validation or misbehave after upgrading from 2024.x.
+  fix: Review the Authentik 2025.x release notes, remove obsolete Redis service/env configuration when targeting 2025.10+, and update Compose worker settings.
+
+- id: KB_AUTHELIA_V4_38_CONFIG
+  repositories:
+    - authelia/authelia
+  trigger: minor_transition
+  from_major: 4
+  from_minor: 37
+  to_major: 4
+  to_minor: 38
+  severity: HIGH
+  summary: Authelia 4.38+ removed or renamed YAML and environment configuration keys
+  impact: Deprecated keys under `notifier.smtp`, `session`, and `storage` cause Authelia 4.38+ to abort startup on strict schema validation.
+  fix: Run `authelia config validate` against your configuration and migrate renamed keys (`notifier.smtp.address`, `session.cookies`, `storage.*`) per the 4.38 migration notes.
+
+- id: KB_KEYCLOAK_QUARKUS_HOSTNAME
+  repositories:
+    - keycloak/keycloak
+  trigger: major_transition
+  from_major: 24
+  to_major: 25
+  severity: HIGH
+  summary: Keycloak 25+ replaced KC_HOSTNAME_STRICT_HTTPS with hostname v2 (KC_HOSTNAME)
+  impact: Legacy `KC_HOSTNAME_STRICT_HTTPS` and old hostname flags were removed or changed behavior in Keycloak 25, breaking reverse-proxy/OIDC redirect URLs.
+  fix: Migrate to Keycloak hostname v2 options (`KC_HOSTNAME` as a full URL or hostname, `KC_HOSTNAME_STRICT`) and remove `KC_HOSTNAME_STRICT_HTTPS`.
+
+- id: KB_PAPERLESS_NGX_REDIS
+  repositories:
+    - paperless-ngx/paperless-ngx
+    - paperlessngx/paperless-ngx
+  trigger: major_transition
+  from_major: 1
+  to_major: 2
+  severity: HIGH
+  summary: Paperless-ngx v2+ requires Redis 7+ and updated PAPERLESS_REDIS broker config
+  impact: Upgrading from Paperless-ngx v1 to v2 against an older Redis instance or legacy broker settings causes task-queue and consumer failures.
+  fix: Upgrade the paired Redis service to Redis 7+ and verify `PAPERLESS_REDIS` uses a valid `redis://` URL.
+
+- id: KB_GITEA_ROOTLESS_PATHS
+  repositories:
+    - gitea/gitea
+  trigger: variant_transition
+  variant: rootless
+  severity: HIGH
+  summary: Gitea standard (/data, s6) vs -rootless (/var/lib/gitea, UID 1000) path and UID break
+  impact: Switching between standard and `-rootless` Gitea images changes default storage paths (`/data` vs `/var/lib/gitea`), SSH/HTTP ports, and runtime UID, risking empty repos or permission errors.
+  fix: Keep the same image variant, or migrate volume mounts (`/data` <-> `/var/lib/gitea`), `app.ini` paths, ports, and volume ownership (UID 1000) before restarting.
+
+- id: KB_GRAFANA_ANGULAR_REMOVED
+  repositories:
+    - grafana/grafana
+    - grafana/grafana-oss
+  trigger: major_transition
+  from_major: 10
+  to_major: 11
+  severity: HIGH
+  summary: Grafana 11 removed legacy AngularJS plugin and panel support
+  impact: Dashboards and third-party plugins relying on AngularJS fail to render or load in Grafana 11+.
+  fix: Migrate legacy panels/plugins to React equivalents (e.g. `graph` -> `timeseries`) before upgrading to Grafana 11.
+
+- id: KB_MARIADB_AUTO_UPGRADE
+  repositories:
+    - library/mariadb
+    - mariadb
+  trigger: major_transition
+  from_major: 10
+  to_major: 11
+  severity: HIGH
+  summary: MariaDB 11+ requires MARIADB_AUTO_UPGRADE=1 or mariadb-upgrade from 10.x
+  impact: System tables created on MariaDB 10.x are incompatible with MariaDB 11+ until `mariadb-upgrade` runs, causing permission or startup errors.
+  fix: Back up databases first, then set `MARIADB_AUTO_UPGRADE=1` (or run `mariadb-upgrade`) during the 10.x -> 11+ transition.
