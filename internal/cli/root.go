@@ -11,7 +11,7 @@ import (
 )
 
 // Version is the semantic version reported by --version and HTTP User-Agent.
-var Version = "v0.3.0"
+var Version = "v0.4.0"
 
 type GlobalFlags struct {
 	Format      string
@@ -60,7 +60,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 	root.PersistentFlags().Bool("version", false, "Print dockflight version and exit")
-	root.PersistentFlags().StringVar(&gf.Format, "format", "table", "Output format: table, json, or markdown")
+	root.PersistentFlags().StringVar(&gf.Format, "format", "table", "Output format: table, json, markdown, or sarif")
 	root.PersistentFlags().StringVar(&gf.Platform, "platform", "", "Target container platform (default linux/<GOARCH>)")
 	root.PersistentFlags().BoolVar(&gf.Strict, "strict", false, "Exit 1 on MEDIUM findings")
 	root.PersistentFlags().BoolVar(&gf.NoCache, "no-cache", false, "Bypass local digest cache")

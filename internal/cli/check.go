@@ -6,13 +6,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/faizaanp/dockflight/internal/compose"
+	"github.com/faizaanp/dockflight/internal/config"
 	"github.com/faizaanp/dockflight/internal/daemon"
 	"github.com/faizaanp/dockflight/internal/diff"
+	"github.com/faizaanp/dockflight/internal/kb"
 	"github.com/faizaanp/dockflight/internal/lock"
 	"github.com/faizaanp/dockflight/internal/oci"
 	"github.com/faizaanp/dockflight/internal/output"
@@ -38,6 +42,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 	var latest bool
 	var useDaemon bool
 	var daemonBin string
+	var recursiveDir string
 
 	cmd := &cobra.Command{
 		Use:   "check",
@@ -72,6 +77,14 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				return errors.New("--daemon cannot be combined with --base-file or --git-base")
 			}
 
+			recursiveSet := cmd.Flags().Changed("recursive")
+			if recursiveSet && strings.TrimSpace(recursiveDir) == "" {
+				return errors.New("--recursive cannot be empty")
+			}
+			if recursiveSet && (len(files) > 0 || len(targets) > 0 || baseFile != "" || lockfileSet) {
+				return errors.New("--recursive cannot be combined with -f/--file, --target, --base-file, or --lockfile")
+			}
+
 			if err := output.ValidateFormat(gf.Format); err != nil {
 				return err
 			}
@@ -88,6 +101,11 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				}
 			}
 
+			kbEngine, err := kb.LoadEmbedded()
+			if err != nil {
+				return err
+			}
+
 			ctx := cmd.Context()
 			if gf.Timeout > 0 {
 				var cancel context.CancelFunc
@@ -95,64 +113,215 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				defer cancel()
 			}
 
-			loadOpts := compose.LoadOptions{Files: files, EnvFile: envFile, Stderr: stderr}
 			var pairs []compose.TargetPair
 			var displayPath string
 			var client *oci.Client
-			var err error
+			var ignoreCfg config.IgnoreFile
+			var hasRootIgnore bool
+			var rootIgnore config.IgnoreFile
+			var stackIgnores map[string]config.IgnoreFile
 
-			switch {
-			case len(targets) > 0:
-				var specs map[string]*diff.ServiceSpec
-				specs, displayPath, err = compose.LoadSpecs(ctx, loadOpts)
-				if err == nil {
-					pairs, err = compose.ResolveTargetFlagPairs(specs, targets)
+			if recursiveSet {
+				stackFiles, err := compose.DiscoverRecursiveComposeFiles(recursiveDir)
+				if err != nil {
+					return err
 				}
-			case baseFile != "":
-				baseOpts := compose.LoadOptions{Files: []string{baseFile}, EnvFile: envFile, Stderr: stderr}
-				pairs, displayPath, err = compose.ResolveBaseFilePairs(ctx, baseOpts, loadOpts)
-			case gitBase != "":
-				pairs, displayPath, err = compose.ResolveGitBasePairs(ctx, gitBase, loadOpts)
-			case latest:
-				var specs map[string]*diff.ServiceSpec
-				specs, displayPath, err = compose.LoadSpecs(ctx, loadOpts)
-				if err == nil {
-					client, err = oci.NewClient(oci.ClientOptions{
-						Platform:  plat,
-						NoCache:   gf.NoCache,
-						UserAgent: "dockflight/" + Version,
-					})
-					if err == nil {
-						pairs, err = discoverLatestPairs(ctx, client, specs, gf.Concurrency, stderr)
-						if err != nil && gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-							err = fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				if len(stackFiles) == 0 {
+					return fmt.Errorf("no Compose files found under %q", recursiveDir)
+				}
+
+				cleanRoot := filepath.Clean(recursiveDir)
+				absRoot, absErr := filepath.Abs(cleanRoot)
+				if absErr != nil {
+					absRoot = cleanRoot
+				}
+				rootIgnorePath := filepath.Join(cleanRoot, config.DefaultIgnoreFileName)
+				rootIgnore, hasRootIgnore, err = config.LoadIgnoreFile(rootIgnorePath)
+				if err != nil {
+					return err
+				}
+
+				client, err = oci.NewClient(oci.ClientOptions{
+					Platform:  plat,
+					NoCache:   gf.NoCache,
+					UserAgent: "dockflight/" + Version,
+				})
+				if err != nil {
+					return err
+				}
+
+				stackIgnores = make(map[string]config.IgnoreFile)
+				lockedStacks := 0
+
+				for _, cf := range stackFiles {
+					absCF, absCFErr := filepath.Abs(cf)
+					if absCFErr != nil {
+						absCF = cf
+					}
+					rel, relErr := filepath.Rel(absRoot, absCF)
+					if relErr != nil {
+						rel = cf
+					}
+					relCompose := filepath.ToSlash(rel)
+					stackDir := filepath.Dir(cf)
+					absStackDir, absStackErr := filepath.Abs(stackDir)
+					if absStackErr != nil {
+						absStackDir = stackDir
+					}
+
+					if absStackDir != absRoot {
+						stackIgnorePath := filepath.Join(stackDir, config.DefaultIgnoreFileName)
+						stackIgnore, hasStackIgnore, igErr := config.LoadIgnoreFile(stackIgnorePath)
+						if igErr != nil {
+							return igErr
+						}
+						if hasStackIgnore {
+							stackIgnores[relCompose] = stackIgnore
 						}
 					}
+
+					stackOpts := compose.LoadOptions{
+						Files:      []string{cf},
+						EnvFile:    envFile,
+						WorkingDir: stackDir,
+						Stderr:     stderr,
+					}
+
+					var stackPairs []compose.TargetPair
+					var stackErr error
+					switch {
+					case gitBase != "":
+						stackPairs, _, stackErr = compose.ResolveGitBasePairs(ctx, gitBase, stackOpts)
+					case latest:
+						var specs map[string]*diff.ServiceSpec
+						specs, _, stackErr = compose.LoadSpecs(ctx, stackOpts)
+						if stackErr == nil {
+							stackPairs, stackErr = discoverLatestPairs(ctx, client, specs, gf.Concurrency, stderr)
+						}
+					case useDaemon:
+						var specs map[string]*diff.ServiceSpec
+						specs, _, stackErr = compose.LoadSpecs(ctx, stackOpts)
+						if stackErr == nil {
+							stackPairs = buildBareDaemonPairs(specs)
+						}
+					default:
+						stackLockPath := filepath.Join(stackDir, lock.DefaultFileName)
+						lf, lErr := lock.Read(stackLockPath)
+						if errors.Is(lErr, os.ErrNotExist) {
+							stackLabel := path.Dir(relCompose)
+							if stackLabel == "." {
+								stackLabel = relCompose
+							}
+							fmt.Fprintf(stderr, "note: stack %s: no dockflight.lock found; skipping\n", stackLabel)
+							continue
+						}
+						if lErr != nil {
+							stackErr = lErr
+							break
+						}
+						lockedStacks++
+						var specs map[string]*diff.ServiceSpec
+						specs, _, stackErr = compose.LoadSpecs(ctx, stackOpts)
+						if stackErr == nil {
+							stackPairs, stackErr = buildPairsFromLockfile(lf, stackLockPath, specs, plat, stderr)
+						}
+					}
+					if stackErr != nil {
+						if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+							return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, stackErr)
+						}
+						return stackErr
+					}
+					if err := ctx.Err(); err != nil {
+						if gf.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) {
+							return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+						}
+						return err
+					}
+
+					stackRelDir := path.Dir(relCompose)
+					for j := range stackPairs {
+						if stackPairs[j].Spec != nil {
+							stackPairs[j].Spec.ComposeFile = relCompose
+						}
+						if stackRelDir != "." {
+							stackPairs[j].Service = stackRelDir + "/" + stackPairs[j].Service
+							if stackPairs[j].Spec != nil {
+								stackPairs[j].Spec.Name = stackPairs[j].Service
+							}
+						}
+					}
+					pairs = append(pairs, stackPairs...)
 				}
-			case useDaemon:
-				var specs map[string]*diff.ServiceSpec
-				specs, displayPath, err = compose.LoadSpecs(ctx, loadOpts)
-				if err == nil {
-					pairs = buildBareDaemonPairs(specs)
+
+				if !latest && !useDaemon && gitBase == "" && lockedStacks == 0 {
+					return errors.New("no dockflight.lock found in any discovered stack; run 'dockflight lock', pass --daemon, or specify --git-base or --latest")
 				}
-			default:
-				var specs map[string]*diff.ServiceSpec
-				specs, displayPath, err = compose.LoadSpecs(ctx, loadOpts)
-				if err == nil {
-					pairs, err = resolveLockfilePairs(files, lockfilePath, lockfileSet, specs, plat, stderr)
+				displayPath = filepath.ToSlash(cleanRoot)
+			} else {
+				loadOpts := compose.LoadOptions{Files: files, EnvFile: envFile, Stderr: stderr}
+				switch {
+				case len(targets) > 0:
+					var specs map[string]*diff.ServiceSpec
+					specs, displayPath, err = compose.LoadSpecs(ctx, loadOpts)
+					if err == nil {
+						pairs, err = compose.ResolveTargetFlagPairs(specs, targets)
+					}
+				case baseFile != "":
+					baseOpts := compose.LoadOptions{Files: []string{baseFile}, EnvFile: envFile, Stderr: stderr}
+					pairs, displayPath, err = compose.ResolveBaseFilePairs(ctx, baseOpts, loadOpts)
+				case gitBase != "":
+					pairs, displayPath, err = compose.ResolveGitBasePairs(ctx, gitBase, loadOpts)
+				case latest:
+					var specs map[string]*diff.ServiceSpec
+					specs, displayPath, err = compose.LoadSpecs(ctx, loadOpts)
+					if err == nil {
+						client, err = oci.NewClient(oci.ClientOptions{
+							Platform:  plat,
+							NoCache:   gf.NoCache,
+							UserAgent: "dockflight/" + Version,
+						})
+						if err == nil {
+							pairs, err = discoverLatestPairs(ctx, client, specs, gf.Concurrency, stderr)
+							if err != nil && gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+								err = fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+							}
+						}
+					}
+				case useDaemon:
+					var specs map[string]*diff.ServiceSpec
+					specs, displayPath, err = compose.LoadSpecs(ctx, loadOpts)
+					if err == nil {
+						pairs = buildBareDaemonPairs(specs)
+					}
+				default:
+					var specs map[string]*diff.ServiceSpec
+					specs, displayPath, err = compose.LoadSpecs(ctx, loadOpts)
+					if err == nil {
+						pairs, err = resolveLockfilePairs(files, lockfilePath, lockfileSet, specs, plat, stderr)
+					}
 				}
-			}
-			if err != nil {
-				if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				if err != nil {
+					if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+					}
+					return err
 				}
-				return err
-			}
-			if err := ctx.Err(); err != nil {
-				if gf.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) {
-					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+				if err := ctx.Err(); err != nil {
+					if gf.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) {
+						return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
+					}
+					return err
 				}
-				return err
+
+				composeDir := "."
+				if resolvedFiles, rErr := compose.DiscoverFiles("", files); rErr == nil && len(resolvedFiles) > 0 {
+					composeDir = filepath.Dir(resolvedFiles[0])
+				}
+				ignoreCfg, _, err = config.DiscoverAndLoad(composeDir, ".")
+				if err != nil {
+					return err
+				}
 			}
 
 			if client == nil {
@@ -176,7 +345,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				scanner = newReleaseScanner()
 			}
 
-			svcReports, err := evaluatePairsConcurrently(ctx, client, inspector, scanner, pairs, plat, gf.Concurrency)
+			svcReports, err := evaluatePairsConcurrently(ctx, client, inspector, kbEngine, scanner, pairs, plat, gf.Concurrency)
 			if err != nil {
 				if gf.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					return fmt.Errorf("command timed out after %s (adjust with --timeout): %w", gf.Timeout, err)
@@ -184,13 +353,40 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			suppressedCount := 0
+			if recursiveSet {
+				for i := range svcReports {
+					if i < len(pairs) && pairs[i].Spec != nil {
+						svcReports[i].ComposeFile = pairs[i].Spec.ComposeFile
+					}
+					if stackIg, ok := stackIgnores[svcReports[i].ComposeFile]; ok {
+						filtered, n := stackIg.ApplySuppressions(svcReports[i : i+1])
+						svcReports[i] = filtered[0]
+						suppressedCount += n
+					}
+				}
+				if hasRootIgnore {
+					var n int
+					svcReports, n = rootIgnore.ApplySuppressions(svcReports)
+					suppressedCount += n
+				}
+			} else if len(ignoreCfg.Ignore) > 0 {
+				var n int
+				svcReports, n = ignoreCfg.ApplySuppressions(svcReports)
+				suppressedCount += n
+			}
+
 			code := diff.ComputeExitCode(svcReports, gf.Strict)
+			footer := diff.MandatoryFooter
+			if suppressedCount > 0 {
+				footer = fmt.Sprintf("%s\n(%d finding(s) suppressed via .dockflight.yml)", diff.MandatoryFooter, suppressedCount)
+			}
 			rep := diff.Report{
 				Mode:        "check",
 				ComposePath: displayPath,
 				Platform:    oci.FormatPlatform(plat),
 				Services:    svcReports,
-				Footer:      diff.MandatoryFooter,
+				Footer:      footer,
 				ExitCode:    code,
 			}
 			if err := output.Render(stdout, gf.Format, rep, isTTY(stdout)); err != nil {
@@ -211,6 +407,7 @@ func newCheckCmd(gf *GlobalFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().BoolVar(&latest, "latest", false, "Check Compose services against newest flavor-compatible semver tag in registry")
 	cmd.Flags().BoolVar(&useDaemon, "daemon", false, "Inspect current local image(s) from Docker/Podman daemon")
 	cmd.Flags().StringVar(&daemonBin, "daemon-bin", "docker", "Container CLI binary for --daemon (e.g. docker, podman)")
+	cmd.Flags().StringVar(&recursiveDir, "recursive", "", "Recursively scan directory for Compose stacks")
 	return cmd
 }
 
@@ -260,6 +457,10 @@ func resolveLockfilePairs(files []string, lockfilePath string, lockfileSet bool,
 		return nil, err
 	}
 
+	return buildPairsFromLockfile(lf, resolvedLockPath, specs, plat, stderr)
+}
+
+func buildPairsFromLockfile(lf lock.File, lockPath string, specs map[string]*diff.ServiceSpec, plat diff.PlatformSpec, stderr io.Writer) ([]compose.TargetPair, error) {
 	targetPlat := oci.FormatPlatform(plat)
 	if lf.Platform != "" && lf.Platform != targetPlat {
 		return nil, fmt.Errorf("lockfile platform %q does not match target platform %q; re-run 'dockflight lock --platform %s'", lf.Platform, targetPlat, targetPlat)
@@ -271,7 +472,7 @@ func resolveLockfilePairs(files []string, lockfilePath string, lockfileSet bool,
 		spec := specs[svcName]
 		locked, ok := lf.Services[svcName]
 		if !ok {
-			fmt.Fprintf(stderr, "note: service %s not in %s; skipping (run 'dockflight lock' to pin)\n", svcName, resolvedLockPath)
+			fmt.Fprintf(stderr, "note: service %s not in %s; skipping (run 'dockflight lock' to pin)\n", svcName, lockPath)
 			continue
 		}
 		img := strings.TrimSpace(locked.Image)
@@ -364,7 +565,7 @@ func discoverLatestPairs(ctx context.Context, client *oci.Client, specs map[stri
 	return pairs, nil
 }
 
-func evaluatePairsConcurrently(ctx context.Context, client *oci.Client, inspector daemon.Inspector, scanner *releases.Scanner, pairs []compose.TargetPair, plat diff.PlatformSpec, concurrency int) ([]diff.ServiceReport, error) {
+func evaluatePairsConcurrently(ctx context.Context, client *oci.Client, inspector daemon.Inspector, kbEngine *kb.Engine, scanner *releases.Scanner, pairs []compose.TargetPair, plat diff.PlatformSpec, concurrency int) ([]diff.ServiceReport, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -426,19 +627,23 @@ func evaluatePairsConcurrently(ctx context.Context, client *oci.Client, inspecto
 				return
 			}
 			findings := diff.Evaluate(oldSnap, newSnap, pair.Spec)
+			sameDigest := (oldSnap.IndexDigest != "" && oldSnap.IndexDigest == newSnap.IndexDigest) ||
+				(oldSnap.ManifestDigest != "" && oldSnap.ManifestDigest == newSnap.ManifestDigest)
+			needsSort := false
+			if kbEngine != nil && newSnap.PlatformSupported && !sameDigest {
+				if kbFindings := kbEngine.Evaluate(oldSnap, newSnap, pair.Spec); len(kbFindings) > 0 {
+					findings = append(findings, kbFindings...)
+					needsSort = true
+				}
+			}
 			if scanner != nil && newSnap.PlatformSupported {
 				if adv := scanner.Scan(evalCtx, oldSnap, newSnap, pair.Spec); len(adv) > 0 {
 					findings = append(findings, adv...)
-					sort.SliceStable(findings, func(i, j int) bool {
-						if findings[i].Severity != findings[j].Severity {
-							return findings[i].Severity > findings[j].Severity
-						}
-						if findings[i].RuleID != findings[j].RuleID {
-							return findings[i].RuleID < findings[j].RuleID
-						}
-						return findings[i].Summary < findings[j].Summary
-					})
+					needsSort = true
 				}
+			}
+			if needsSort {
+				sortFindings(findings)
 			}
 			results[idx] = diff.ServiceReport{
 				Service:  pair.Service,
@@ -458,4 +663,16 @@ func evaluatePairsConcurrently(ctx context.Context, client *oci.Client, inspecto
 		return nil, err
 	}
 	return results, nil
+}
+
+func sortFindings(findings []diff.Finding) {
+	sort.SliceStable(findings, func(i, j int) bool {
+		if findings[i].Severity != findings[j].Severity {
+			return findings[i].Severity > findings[j].Severity
+		}
+		if findings[i].RuleID != findings[j].RuleID {
+			return findings[i].RuleID < findings[j].RuleID
+		}
+		return findings[i].Summary < findings[j].Summary
+	})
 }

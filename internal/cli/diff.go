@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/faizaanp/dockflight/internal/diff"
+	"github.com/faizaanp/dockflight/internal/kb"
 	"github.com/faizaanp/dockflight/internal/oci"
 	"github.com/faizaanp/dockflight/internal/output"
 	"github.com/spf13/cobra"
@@ -38,6 +39,10 @@ func newDiffCmd(gf *GlobalFlags, stdout, _ io.Writer) *cobra.Command {
 				ctx, cancel = context.WithTimeout(ctx, gf.Timeout)
 				defer cancel()
 			}
+			kbEngine, err := kb.LoadEmbedded()
+			if err != nil {
+				return err
+			}
 			client, err := oci.NewClient(oci.ClientOptions{
 				Platform:  plat,
 				NoCache:   gf.NoCache,
@@ -61,6 +66,14 @@ func newDiffCmd(gf *GlobalFlags, stdout, _ io.Writer) *cobra.Command {
 				return err
 			}
 			findings := diff.Evaluate(oldSnap, newSnap, nil)
+			sameDigest := (oldSnap.IndexDigest != "" && oldSnap.IndexDigest == newSnap.IndexDigest) ||
+				(oldSnap.ManifestDigest != "" && oldSnap.ManifestDigest == newSnap.ManifestDigest)
+			if kbEngine != nil && newSnap.PlatformSupported && !sameDigest {
+				if kbFindings := kbEngine.Evaluate(oldSnap, newSnap, nil); len(kbFindings) > 0 {
+					findings = append(findings, kbFindings...)
+					sortFindings(findings)
+				}
+			}
 			svcRep := []diff.ServiceReport{{
 				OldRef:   args[0],
 				OldSrc:   oldSnap.Source,

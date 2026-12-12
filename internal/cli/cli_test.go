@@ -261,7 +261,7 @@ func TestCLICheckReleaseNotesAdvisoryAndNoReleasesFlag(t *testing.T) {
 	defer regSrv.Close()
 	host := strings.TrimPrefix(regSrv.URL, "http://")
 
-	oldRef := pushImg(t, host, "traefik:v2.11.0", v1.ConfigFile{
+	oldRef := pushImg(t, host, "org/proxy:v2.11.0", v1.ConfigFile{
 		OS: "linux", Architecture: "amd64",
 		Config: v1.Config{
 			Labels: map[string]string{
@@ -269,7 +269,7 @@ func TestCLICheckReleaseNotesAdvisoryAndNoReleasesFlag(t *testing.T) {
 			},
 		},
 	})
-	newRef := pushImg(t, host, "traefik:v3.0.0", v1.ConfigFile{
+	newRef := pushImg(t, host, "org/proxy:v3.0.0", v1.ConfigFile{
 		OS: "linux", Architecture: "amd64",
 		Config: v1.Config{
 			Labels: map[string]string{
@@ -277,7 +277,7 @@ func TestCLICheckReleaseNotesAdvisoryAndNoReleasesFlag(t *testing.T) {
 			},
 		},
 	})
-	armOnlyRef := pushImg(t, host, "traefik:v3.0.0-arm", v1.ConfigFile{
+	armOnlyRef := pushImg(t, host, "org/proxy:v3.0.0-arm", v1.ConfigFile{
 		OS: "linux", Architecture: "arm64", Variant: "v8",
 		Config: v1.Config{
 			Labels: map[string]string{
@@ -807,7 +807,7 @@ func TestCLITimeoutNeverFailsOpenAndSubcommandVersion(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		cancelledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
-		reps, err := evaluatePairsConcurrently(cancelledCtx, client, nil, nil, pairs, diff.PlatformSpec{OS: "linux", Arch: "amd64"}, 4)
+		reps, err := evaluatePairsConcurrently(cancelledCtx, client, nil, nil, nil, pairs, diff.PlatformSpec{OS: "linux", Arch: "amd64"}, 4)
 		if err == nil || len(reps) > 0 {
 			t.Fatalf("iteration %d: pre-cancelled evaluatePairsConcurrently failed open: reps=%+v err=%v", i, reps, err)
 		}
@@ -844,5 +844,61 @@ func TestCLITimeoutNeverFailsOpenAndSubcommandVersion(t *testing.T) {
 		if code != 0 || !strings.Contains(stdout.String(), Version) {
 			t.Fatalf("args %v: expected exit 0 with version %q, got code=%d stdout=%q stderr=%q", args, Version, code, stdout.String(), stderr.String())
 		}
+	}
+}
+
+func TestCLIM4FlagValidationAndDiffKB(t *testing.T) {
+	if Version != "v0.4.0" {
+		t.Fatalf("Version = %q, want v0.4.0", Version)
+	}
+
+	dir := t.TempDir()
+	cFile := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(cFile, []byte("services:\n  web:\n    image: nginx:1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := t.TempDir()
+
+	for _, tc := range []struct {
+		args    []string
+		wantSub string
+	}{
+		{[]string{"check", "--recursive", ""}, "--recursive cannot be empty"},
+		{[]string{"check", "--recursive", "   "}, "--recursive cannot be empty"},
+		{[]string{"check", "--recursive", dir, "-f", cFile}, "--recursive cannot be combined"},
+		{[]string{"check", "--recursive", dir, "--target", "web=nginx:1.26"}, "--recursive cannot be combined"},
+		{[]string{"check", "--recursive", dir, "--base-file", cFile}, "--recursive cannot be combined"},
+		{[]string{"check", "--recursive", dir, "--lockfile", filepath.Join(dir, "dockflight.lock")}, "--recursive cannot be combined"},
+		{[]string{"check", "--recursive", emptyDir}, "no Compose files found"},
+		{[]string{"check", "--recursive", dir}, "no dockflight.lock found in any discovered stack"},
+	} {
+		var out, errBuf bytes.Buffer
+		c := Run(tc.args, &out, &errBuf)
+		if c != 3 || !strings.Contains(errBuf.String(), tc.wantSub) {
+			t.Fatalf("args %v: expected exit 3 containing %q, got code=%d stderr=%q", tc.args, tc.wantSub, c, errBuf.String())
+		}
+	}
+
+	// Verify standalone `dockflight diff` evaluates embedded KB rules and renders SARIF
+	srv := httptest.NewServer(registry.New())
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	oldRef := pushImg(t, host, "library/traefik:2.11", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{Labels: map[string]string{"org.opencontainers.image.version": "2.11"}},
+	})
+	newRef := pushImg(t, host, "library/traefik:3.0", v1.ConfigFile{
+		OS: "linux", Architecture: "amd64",
+		Config: v1.Config{Labels: map[string]string{"org.opencontainers.image.version": "3.0"}},
+	})
+
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"diff", "--platform", "linux/amd64", "--no-cache", "--format", "sarif", oldRef, newRef}, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected exit 1 (HIGH KB_TRAEFIK_V2_TO_V3), got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "KB_TRAEFIK_V2_TO_V3") || !strings.Contains(out.String(), `"version": "2.1.0"`) {
+		t.Fatalf("expected KB_TRAEFIK_V2_TO_V3 and SARIF 2.1.0 in diff output:\n%s", out.String())
 	}
 }

@@ -430,7 +430,7 @@ func TestM2AcceptanceReleaseNotesAdvisoryFormatsAndSecretSafety(t *testing.T) {
 	defer regSrv.Close()
 	host := strings.TrimPrefix(regSrv.URL, "http://")
 
-	oldRef := pushImg(t, host, "traefik:v2.11.0", v1.ConfigFile{
+	oldRef := pushImg(t, host, "org/proxy:v2.11.0", v1.ConfigFile{
 		OS: "linux", Architecture: "amd64",
 		Config: v1.Config{
 			Labels: map[string]string{
@@ -438,7 +438,7 @@ func TestM2AcceptanceReleaseNotesAdvisoryFormatsAndSecretSafety(t *testing.T) {
 			},
 		},
 	})
-	newRef := pushImg(t, host, "traefik:v3.0.0", v1.ConfigFile{
+	newRef := pushImg(t, host, "org/proxy:v3.0.0", v1.ConfigFile{
 		OS: "linux", Architecture: "amd64",
 		Config: v1.Config{
 			Labels: map[string]string{
@@ -446,7 +446,7 @@ func TestM2AcceptanceReleaseNotesAdvisoryFormatsAndSecretSafety(t *testing.T) {
 			},
 		},
 	})
-	infoRef := pushImg(t, host, "traefik:v3.0.1", v1.ConfigFile{
+	infoRef := pushImg(t, host, "org/proxy:v3.0.1", v1.ConfigFile{
 		OS: "linux", Architecture: "amd64",
 		Config: v1.Config{
 			Labels: map[string]string{
